@@ -1,0 +1,13 @@
+{
+  "addons": {
+    "{12eb1a83-55e9-45af-a13c-1f879e6b951c}": {
+      "updates": [
+        {
+          "version": "1.4.5",
+          "update_link": "https://github.com/bummingthroughdreamtown/Bazaar/releases/download/v1.4.5/Bazaar-firefox-v1.4.5.xpi",
+          "update_hash": "sha256:f355a0e58911ce4c95bd6ac10de8187ba0468c2d3337cf0afbe14415184ebf63"
+        }
+      ]
+    }
+  }
+}
