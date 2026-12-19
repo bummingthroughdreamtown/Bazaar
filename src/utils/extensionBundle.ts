@@ -116,7 +116,7 @@ function buildManifestJson(): string {
     {
       manifest_version: 3,
       name: 'Bazaar for Firefox',
-      version: '1.4.5',
+      version: '1.4.6',
       description:
         'Firefox overlay for Facebook Marketplace with approximate drive times, pickup maps, favorite filters and local listing tools.',
       permissions: ['storage', 'activeTab', 'webRequest', 'webRequestBlocking'],
@@ -163,8 +163,8 @@ function buildManifestJson(): string {
         },
         {
           matches: ['https://www.facebook.com/*', 'https://m.facebook.com/*'],
-          js: ['navigation.js'],
-          css: ['navigation.css'],
+          js: ['navigation.js', 'home-feed.js'],
+          css: ['navigation.css', 'home-feed.css'],
           run_at: 'document_idle',
         },
       ],
@@ -4821,6 +4821,12 @@ function buildPopupHtml(): string {
     <a class="secondary" href="https://www.messenger.com/marketplace" target="_blank" rel="noopener">Open Messenger</a>
     <label class="toggle-row"><input id="hide-reels" type="checkbox" checked /> Hide top Reels tab</label>
     <label class="toggle-row"><input id="hide-shipping" type="checkbox" checked /> Hide listings marked Ships to you</label>
+    <section class="settings" aria-labelledby="home-filters-title">
+      <h2 id="home-filters-title">Facebook home feed</h2>
+      <label class="toggle-row"><input id="hide-home-reels" type="checkbox" checked /> Hide Reels</label>
+      <label class="toggle-row"><input id="hide-home-people" type="checkbox" checked /> Hide People You May Know</label>
+      <label class="toggle-row"><input id="hide-home-ads" type="checkbox" checked /> Hide sponsored posts and ads</label>
+    </section>
     <section class="settings" aria-labelledby="carto-title">
       <h2 id="carto-title">CARTO map settings</h2>
       <form id="carto-form" autocomplete="off">
@@ -4914,6 +4920,19 @@ reelsToggle.onchange=async()=>{
   try { await browser.storage.local.set({bazaar_hide_reels:reelsToggle.checked}); }
   catch (_) { reelsToggle.checked=!reelsToggle.checked; }
 };
+const homeToggles=[
+  ['hide-home-reels','bazaar_hide_home_reels'],
+  ['hide-home-people','bazaar_hide_home_people'],
+  ['hide-home-ads','bazaar_hide_home_ads']
+];
+for(const [id,key] of homeToggles){
+  const toggle=document.getElementById(id);
+  browser.storage.local.get(key).then(data=>{toggle.checked=data[key]!==false;}).catch(()=>{});
+  toggle.onchange=async()=>{
+    try{await browser.storage.local.set({[key]:toggle.checked});}
+    catch(_){toggle.checked=!toggle.checked;}
+  };
+}
 const shippingToggle=document.getElementById('hide-shipping');
 browser.storage.local.get('bazaar_hide_shipping').then(data=>{
   shippingToggle.checked=data.bazaar_hide_shipping!==false;
@@ -5015,8 +5034,246 @@ function buildNavigationCss(): string {
 `;
 }
 
+function buildHomeFeedJs(): string {
+  return String.raw`(() => {
+  'use strict';
+  if (window.__bazaarHomeFeed) return;
+  window.__bazaarHomeFeed = true;
+  const CLASS='bazaar-home-feed-hidden';
+  const KEYS={reels:'bazaar_hide_home_reels',people:'bazaar_hide_home_people',ads:'bazaar_hide_home_ads'};
+  const state={reels:true,people:true,ads:true};
+  const MAIN='main,[role="main"],#m_newsfeed_stream,#main_container';
+  const FEED='[role="feed"],#m_newsfeed_stream';
+  const RAIL='[role="complementary"],aside,[data-pagelet="RightRail"]';
+  const ARTICLE='article,[role="article"]';
+  const UNIT=ARTICLE+', [data-testid="fbfeed_story"],[data-testid="story"],[data-pagelet^="FeedUnit"]';
+  const EXCLUDED='nav,[role="navigation"],[role="banner"],[role="dialog"],[role="menu"],[role="menuitem"],form,[contenteditable="true"],[role="comment"]';
+  const BODY='[data-ad-preview="message"],[data-ad-comet-preview="message"],[data-testid="post_message"],[data-ad-rendering-role="story_message"],[data-testid="comment"],[aria-label^="Comment by"]';
+  const HEADING='h1,h2,h3,h4,[role="heading"]';
+  const LABELS=HEADING+',a[href],span,abbr,button,[role="button"],[aria-label],[aria-labelledby],[title]';
+  const HEADER='header,[data-testid="story-subtitle"],[data-ad-rendering-role="timestamp"],[data-ad-rendering-role="profile_name"]';
+  const REELS=new Set(['reel','reels','reels and short videos','reels & short videos','reels and videos','suggested reels','reels for you']);
+  const PEOPLE=new Set(['people you may know','suggested friends']);
+  const ADS=new Set(['sponsored','advertisement','advertisements','ads']);
+  const HOME_PATH=/^\/(?:home(?:\.php)?\/?)?$/i;
+  const RESERVED=new Set(['reel','reels','watch','marketplace','groups','friends','gaming','feed','feeds','ads','help','settings','notifications','messages','photo','photo.php','video','videos','permalink.php','story.php','share','login','saved','l.php']);
+  let ready=false,pending=null,lastPath=location.pathname,hidden=new Set();
+
+  function homePage(){return HOME_PATH.test(location.pathname);}
+  function normalize(value){
+    return String(value||'').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
+  }
+  function labels(node){
+    const values=[node.getAttribute('aria-label'),node.getAttribute('title'),node.textContent];
+    const labelled=node.getAttribute('aria-labelledby');
+    if(labelled)values.push(labelled.split(/\s+/).map(id=>document.getElementById(id)?.textContent||'').join(' '));
+    return values.filter(v=>v&&String(v).length<=250).map(normalize).filter(v=>v&&v.length<=100);
+  }
+  function kind(node){
+    for(const value of labels(node)){
+      if(REELS.has(value))return 'reels';
+      if(PEOPLE.has(value))return 'people';
+      // Facebook sometimes renders the English label as separate text spans.
+      if(ADS.has(value)||value.replace(/\s/g,'')==='sponsored')return 'ads';
+    }
+    return '';
+  }
+  function excluded(node){return Boolean(node.closest(EXCLUDED));}
+  function contentLabel(node,article){
+    return excluded(node)||Boolean(node.closest(BODY))||
+      Boolean(article&&node.closest(ARTICLE)&&node.closest(ARTICLE)!==article);
+  }
+  function fbPath(anchor){
+    try {
+      const u=new URL(anchor.getAttribute('href')||'',location.origin);
+      if(!['www.facebook.com','m.facebook.com','facebook.com'].includes(u.hostname)||u.protocol!=='https:')return '';
+      return u.pathname;
+    }catch(_){return '';}
+  }
+  function reelLink(anchor){return /^\/reels?\/[a-z0-9_-]+\/?$/i.test(fbPath(anchor));}
+  function publisherLink(anchor){
+    const path=fbPath(anchor);
+    return /^\/(?:profile\.php|people\/[^/]+|pages\/[^/]+)/i.test(path)||
+      (/^\/[a-z0-9._-]+\/?$/i.test(path)&&!RESERVED.has(path.slice(1).replace(/\/$/,'').toLowerCase()));
+  }
+  function adLink(anchor){return /^\/ads\/(?:about|details)(?:\/|$)/i.test(fbPath(anchor));}
+  function outbound(anchor){
+    try{
+      const u=new URL(anchor.getAttribute('href')||'',location.origin);
+      return u.protocol==='https:'&&(!['www.facebook.com','m.facebook.com','facebook.com'].includes(u.hostname)||u.pathname==='/l.php');
+    }catch(_){return false;}
+  }
+  function friendControl(node){
+    if(!node.matches('button,[role="button"],a[href]'))return false;
+    return labels(node).some(v=>v==='add friend'||/^add .{1,70} as a friend$/.test(v));
+  }
+  function primaryArticles(root){
+    return Array.from(root.querySelectorAll(ARTICLE)).filter(node=>{
+      for(let p=node.parentElement;p&&p!==root;p=p.parentElement)if(p.matches(ARTICLE))return false;
+      return true;
+    });
+  }
+  function primaryArticle(root){
+    if(root.matches(ARTICLE))return root;
+    const articles=primaryArticles(root);
+    return articles.length===1?articles[0]:null;
+  }
+  function evidence(root,article=null){
+    const links=Array.from(root.querySelectorAll('a[href]')).filter(a=>!contentLabel(a,article));
+    const reels=links.filter(reelLink);
+    const reelMedia=reels.some(a=>a.querySelector('img,video,[role="img"]')||labels(a).some(v=>/^watch (?:this )?reel$|^play (?:this )?reel$|^reel by /.test(v)));
+    const friend=Array.from(root.querySelectorAll('button,[role="button"],a[href]')).some(e=>!contentLabel(e,article)&&friendControl(e));
+    const outboundMedia=links.some(a=>outbound(a)&&Boolean(a.querySelector('img,[role="img"]')));
+    return {reels:reels.length,video:!!root.querySelector('video'),reelMedia,friend,outboundMedia};
+  }
+  function claimUnit(root){
+    const reasons=new Set();
+    if(excluded(root)||root.matches(FEED+', '+MAIN+', '+RAIL))return reasons;
+    const primary=primaryArticle(root);
+    // A feed pagelet must be a single post or a single suggestion module,
+    // not an aggregate containing multiple independent stories.
+    if(!primary&&primaryArticles(root).length>1)return reasons;
+    const article=primary||(root.matches(UNIT)?root:null);
+    const domain=article||root;
+    const ev=evidence(domain,article);
+    let publisher=null,beforeBody=true,index=0,hasAds=false;
+    const markers=Array.from(domain.querySelectorAll(LABELS+', '+BODY));
+    if(domain.hasAttribute('aria-label')||domain.hasAttribute('aria-labelledby'))markers.unshift(domain);
+    for(const n of markers){
+      if(n.matches(BODY)){beforeBody=false;continue;}
+      if(contentLabel(n,article))continue;
+      if(n.matches('a[href]')&&publisherLink(n))publisher=n;
+      index++;
+      const k=kind(n);
+      if(!k)continue;
+      const heading=n.matches(HEADING)||!!n.closest(HEADING);
+      const headingLike=heading||n.hasAttribute('aria-label')||n.hasAttribute('aria-labelledby')||n.hasAttribute('title');
+      if(k==='ads'&&article){
+        const anchor=n.closest('a[href]');
+        const explicitDisclosure=anchor&&adLink(anchor);
+        // Exact label in story metadata. Avoid matching arbitrary post text,
+        // comments, nested/shared articles, or an organic username.
+        const inHeader=!!n.closest(HEADER);
+        let metadataGroup=false;
+        for(let p=n.parentElement,depth=0;publisher&&p&&p!==domain&&depth<5;p=p.parentElement,depth++){
+          if(p.contains(publisher)&&!p.querySelector(BODY)&&normalize(p.textContent).length<220){metadataGroup=true;break;}
+        }
+        const authorLabel=anchor&&publisherLink(anchor)&&!adLink(anchor);
+        if(!authorLabel&&labels(n).some(v=>v.replace(/\s/g,'')==='sponsored'||v==='advertisement')&&
+          (explicitDisclosure||inHeader||(n===domain&&headingLike)||(beforeBody&&metadataGroup&&index<60)))hasAds=true;
+      }
+      if(!beforeBody)continue;
+      if(k==='people'&&ev.friend&&(headingLike||index<45))reasons.add('people');
+      if(k==='reels'&&(ev.reels>0||ev.video)&&(headingLike||index<45))reasons.add('reels');
+    }
+    if(hasAds)reasons.add('ads');
+    if(article&&ev.reelMedia)reasons.add('reels');
+    // Descriptive pagelet attributes on modules are a secondary signal,
+    // always requiring actual friend controls or reel media/links.
+    const pagelet=normalize(root.getAttribute('data-pagelet'));
+    if(/^peopleyoumayknow|^suggestedfriends/.test(pagelet)&&ev.friend)reasons.add('people');
+    if(/^reels|^shortvideos/.test(pagelet)&&(ev.reels||ev.video))reasons.add('reels');
+    return reasons;
+  }
+
+  function topUnit(node,scope){
+    for(let p=node.parentElement;p&&p!==scope;p=p.parentElement)
+      if(p.matches(UNIT))return false;
+    return true;
+  }
+  function collapseWrapper(node,scope){
+    // Collapse single-child layout wrappers, but never a feed, rail, main
+    // element or wrapper shared by other posts.
+    let best=node;
+    for(let p=node.parentElement,depth=0;p&&p!==scope&&depth<4;p=p.parentElement,depth++){
+      if(p.matches(FEED+', '+MAIN+', '+RAIL)||p.children.length!==1||excluded(p))break;
+      best=p;
+    }
+    return best;
+  }
+  function moduleClaim(title,scope,isRail){
+    const k=kind(title);
+    if(!k||!state[k]||(k==='ads'&&!isRail)||contentLabel(title,null)||title.closest(UNIT))return null;
+    // A standalone suggestion/reel/advertising module is not an ordinary
+    // story. Require its heading/label plus a matching control or media.
+    for(let box=title.parentElement,depth=0;box&&box!==scope&&depth<7;box=box.parentElement,depth++){
+      if(box.matches(UNIT+', '+FEED+', '+MAIN+', '+RAIL)||excluded(box))break;
+      if(box.querySelector(ARTICLE))break;
+      const headings=Array.from(box.querySelectorAll(HEADING)).filter(h=>!h.contains(title)&&!title.contains(h));
+      if(headings.some(h=>kind(h)!==k))break;
+      const ev=evidence(box);
+      if((k==='people'&&ev.friend)||(k==='reels'&&(ev.reels||ev.video))||
+        (k==='ads'&&isRail&&ev.outboundMedia))return collapseWrapper(box,scope);
+    }
+    return null;
+  }
+  function scan(){
+    lastPath=location.pathname;
+    const desired=new Set();
+    if(ready&&homePage()&&Object.values(state).some(Boolean)){
+      const allScopes=new Set([...document.querySelectorAll(FEED),...document.querySelectorAll(MAIN),...document.querySelectorAll(RAIL)]);
+      const scopes=[...allScopes].filter(scope=>!excluded(scope));
+      // Prefer the concrete feed (including feeds nested inside main);
+      // main is a fallback for mobile markup and non-feed modules.
+      const seen=new Set();
+      for(const scope of scopes){
+        const isRail=scope.matches(RAIL);
+        if(!isRail)for(const root of scope.querySelectorAll(UNIT)){
+          if(seen.has(root)||excluded(root)||!topUnit(root,scope)||(root.closest(FEED)&&root.closest(FEED)!==scope))continue;
+          seen.add(root);
+          const reasons=claimUnit(root);
+          if([...reasons].some(k=>state[k]))desired.add(collapseWrapper(root,scope));
+        }
+        // Scan titled modules outside article boundaries. Navigation,
+        // composer, dialogs and other posts are never considered modules.
+        if(state.people||state.reels||(isRail&&state.ads))for(const title of scope.querySelectorAll(LABELS)){
+          if(title.closest(UNIT)||excluded(title)||(title.closest(FEED)&&title.closest(FEED)!==scope))continue;
+          if(!title.matches(HEADING)&&!title.closest(HEADING)&&
+            !title.hasAttribute('aria-label')&&!title.hasAttribute('aria-labelledby')&&!title.matches('span'))continue;
+          const box=moduleClaim(title,scope,isRail);
+          if(box)desired.add(box);
+        }
+      }
+    }
+    for(const node of hidden)if(!desired.has(node))node.classList.remove(CLASS);
+    for(const node of desired)if(!hidden.has(node)||!node.classList.contains(CLASS))node.classList.add(CLASS);
+    hidden=desired;
+  }
+  function schedule(){
+    if(!homePage()&&hidden.size===0)return;
+    if(pending!==null)return;
+    pending=setTimeout(()=>{pending=null;scan();},120);
+  }
+  browser.storage.onChanged.addListener((changes,area)=>{
+    if(area!=='local')return;
+    let changed=false;
+    for(const [category,key] of Object.entries(KEYS))if(Object.prototype.hasOwnProperty.call(changes,key)){
+      state[category]=changes[key].newValue!==false;changed=true;
+    }
+    if(changed){ready=true;scan();}
+  });
+  browser.storage.local.get(Object.values(KEYS)).then(data=>{
+    for(const [category,key] of Object.entries(KEYS))state[category]=data[key]!==false;
+    ready=true;scan();
+  }).catch(()=>{ready=true;scan();});
+  const observer=new MutationObserver(schedule);
+  observer.observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,
+    attributeFilter:['href','aria-label','aria-labelledby','role','title','data-pagelet','data-testid','data-ad-preview','data-ad-comet-preview']});
+  window.addEventListener('popstate',schedule);
+  window.addEventListener('pageshow',schedule);
+  // Facebook's SPA routing may change path without emitting popstate.
+  setInterval(()=>{if(location.pathname!==lastPath)scan();},800);
+})();
+`;
+}
+
+function buildHomeFeedCss(): string {
+  return '.bazaar-home-feed-hidden { display:none !important; }\n';
+}
+
+
 function buildReadmeTxt(): string {
-  return `Bazaar Firefox Extension v1.4.3
+  return `Bazaar Firefox Extension v1.4.6
 ================================
 No Facebook developer account, Facebook API key, Google AI Studio or hosted web app is required.
 
@@ -5034,7 +5291,7 @@ Saved and navigation:
 - Enable Filter Marketplace images in the popout (or click Image filter beneath Bazaar). Existing search and tags determine which photos load. Nonmatching listing images use a black placeholder with white text reading Does not meet current tag filter criteria. Click the filter label again to restore the images. Firefox briefly holds unknown Facebook CDN image requests to allow classification; unknown or already-started requests may still load.
 - Ranked cards include a top-right Hide button. Bazaar invokes a recognizable native Facebook Hide control when available, otherwise hides the ID locally in tag results; Restore Bazaar-hidden clears only Bazaar's local hiding, not Facebook actions.
 - Marketplace results labeled Ships to you are hidden by default. Restore them with the Hide listings marked Ships to you checkbox in the toolbar. The open listing detail is never hidden.
-- Bazaar hides the top Reels navigation item by default. Use the Hide top Reels tab checkbox in the Firefox toolbar to restore it.
+- Bazaar hides the top Reels navigation item by default. Use the Hide top Reels tab checkbox in the Firefox toolbar to restore it. On the Facebook home page only, it hides recognizable Reels, People You May Know modules and clearly labeled sponsored posts/ads by default. Use the three independent Facebook home feed checkboxes to restore them. This is a local visual filter; it does not prevent Facebook from fetching posts or guarantee detection of all ads.
 
 Android Firefox 140+:
 - Version 1.4.1 changes the old generic ID to a unique permanent ID for Mozilla signing. Disable any old copy before enabling this one. Settings and caches are separate; do not uninstall your old copy if you need its data. Future versions will keep this ID.
@@ -5064,6 +5321,8 @@ export function buildMapketplaceExtensionZipBytes(
     {name: 'content.js', content: buildContentJs()},
     {name: 'navigation.js', content: buildNavigationJs()},
     {name: 'navigation.css', content: buildNavigationCss()},
+    {name: 'home-feed.js', content: buildHomeFeedJs()},
+    {name: 'home-feed.css', content: buildHomeFeedCss()},
     {name: 'popup.html', content: buildPopupHtml()},
     {name: 'popup.js', content: buildPopupJs()},
     {name: 'README.txt', content: buildReadmeTxt()},

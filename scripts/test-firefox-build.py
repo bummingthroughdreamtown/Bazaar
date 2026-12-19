@@ -33,6 +33,10 @@ with zipfile.ZipFile(archive) as package:
     content = package.read('content.js').decode()
     assert 'APP_URL' not in content and 'mkp_import' not in content
     assert 'MKP_SHOW_MAP' in content and 'findFacebookMenu' in content
+    assert 'home-feed.js' in expected and 'home-feed.css' in expected
+    assert '.bazaar-home-feed-hidden { display:none !important; }' in package.read('home-feed.css').decode()
+    for toggle in ('hide-home-reels', 'hide-home-people', 'hide-home-ads'):
+        assert ('id="' + toggle + '"').encode() in package.read('popup.html')
     assert 'findMeetupChoiceNode' not in content and 'injectInlineDriveBadge' not in content
     assert 'syncShippingFilter' in content and 'renderToolbarDrive' in content
     assert 'Does not meet current tag filter criteria' in content
@@ -58,6 +62,7 @@ with zipfile.ZipFile(archive) as package:
                 subprocess.run(['node', '--check', str(path)], check=True)
         subprocess.run(['node', 'scripts/test-carto.mjs', directory], check=True)
         subprocess.run(['node', 'scripts/test-saved-nav.mjs', directory], check=True)
+        subprocess.run(['node', 'scripts/test-home-feed.mjs', directory], check=True)
         subprocess.run(['node', 'scripts/test-search-cache.mjs', directory], check=True)
         subprocess.run(['node', 'scripts/test-loader.mjs', directory], check=True)
 subprocess.run([sys.executable, 'scripts/test-firefox-update.py', str(archive)], check=True)
