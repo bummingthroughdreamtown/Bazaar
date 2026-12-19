@@ -1,0 +1,106 @@
+name: Sign and publish Firefox auto-update
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# Never sign pull requests or runs on unreviewed feature branches.
+permissions:
+  contents: read
+
+concurrency:
+  group: bazaar-firefox-signed-release
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.repository == 'bummingthroughdreamtown/Bazaar' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build and test exact package
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          node scripts/build-firefox.mjs
+          python3 scripts/test-firefox-build.py
+          version=$(python3 -c 'import zipfile,json; print(json.loads(zipfile.ZipFile("dist-firefox/Bazaar-firefox.zip").read("manifest.json"))["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag must match the package manifest version." >&2
+            exit 1
+          fi
+          mkdir -p dist-firefox/source dist-firefox/signed
+          unzip -q dist-firefox/Bazaar-firefox.zip -d dist-firefox/source
+          # These files reproduce the add-on without the legacy web application.
+          zip -q dist-firefox/Bazaar-source.zip scripts/build-firefox.mjs src/utils/extensionBundle.ts README.md
+      - name: Check public update repository before submitting to Mozilla
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/bummingthroughdreamtown/Bazaar | jq -e             '.private == false and .default_branch == "main" and (.full_name | ascii_downcase) == "bummingthroughdreamtown/bazaar"' >/dev/null
+      - name: Install pinned Mozilla signing CLI
+        run: npm install --prefix "$RUNNER_TEMP/bazaar-web-ext" --ignore-scripts --no-audit --no-fund web-ext@10.10.0
+      - name: Sign with Mozilla (unlisted channel)
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [[ -z "$WEB_EXT_API_KEY" || -z "$WEB_EXT_API_SECRET" ]]; then
+            echo "Set AMO_JWT_ISSUER and AMO_JWT_SECRET in the source repository's Actions secrets." >&2
+            exit 1
+          fi
+          "$RUNNER_TEMP/bazaar-web-ext/node_modules/.bin/web-ext" sign \
+            --channel unlisted \
+            --source-dir dist-firefox/source \
+            --artifacts-dir dist-firefox/signed \
+            --upload-source-code dist-firefox/Bazaar-source.zip \
+            --timeout 900000 --approval-timeout 1500000
+      - name: Verify signed add-on and prepare update
+        run: |
+          shopt -s nullglob
+          xpis=(dist-firefox/signed/*.xpi)
+          if [[ ${#xpis[@]} != 1 ]]; then
+            echo "Expected exactly one Mozilla-signed XPI." >&2
+            exit 1
+          fi
+          python3 scripts/publish-firefox-update.py \
+            --unsigned dist-firefox/Bazaar-firefox.zip --signed "${xpis[0]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bazaar-signed-update
+          path: |
+            dist-firefox/Bazaar-firefox.zip
+            dist-firefox/publish/*.xpi
+            dist-firefox/publish/updates.json
+          if-no-files-found: error
+          retention-days: 30
+  publish:
+    needs: sign
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Bazaar-signed-update
+          path: dist-firefox
+      - name: Publish signed version to the public Bazaar repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          xpis=(dist-firefox/publish/*.xpi)
+          if [[ ${#xpis[@]} != 1 ]]; then exit 1; fi
+          python3 scripts/publish-firefox-update.py --unsigned dist-firefox/Bazaar-firefox.zip \
+            --signed "${xpis[0]}" --publish

@@ -1,0 +1,8 @@
+dist-firefox/
+node_modules/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.xpi
+*.zip
