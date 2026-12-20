@@ -116,10 +116,11 @@ function buildManifestJson(): string {
     {
       manifest_version: 3,
       name: 'Bazaar for Firefox',
-      version: '1.4.6',
+      version: '1.4.7',
       description:
         'Firefox overlay for Facebook Marketplace with approximate drive times, pickup maps, favorite filters and local listing tools.',
       permissions: ['storage', 'activeTab', 'webRequest', 'webRequestBlocking'],
+      optional_permissions: ['tabHide'],
       host_permissions: [
         'https://www.facebook.com/*',
         'https://m.facebook.com/*',
@@ -914,7 +915,7 @@ function configureImageGate(msg, sender) {
 }
 function gatePhotoRequest(details) {
   if (details.type !== 'image' || details.frameId !== 0 || !marketplaceFeedUrl(details.documentUrl || details.originUrl || '')) return {};
-  if(loaderRecord?.worker===details.tabId&&loaderRecord.blockPhotos!==false&&sameLoaderPage(details.documentUrl||details.originUrl,loaderRecord.page)&&photoUrl(details.url))return {cancel:true};
+  if(loaderRecord?.worker===details.tabId&&loaderRecord.hidden===true&&loaderRecord.blockPhotos!==false&&sameLoaderPage(details.documentUrl||details.originUrl,loaderRecord.page)&&photoUrl(details.url))return {cancel:true};
   const gate = imageGates.get(details.tabId);
   if (!gate || Date.now()-gate.at>IMAGE_GATE_TTL_MS) return {};
   const url = photoUrl(details.url);
@@ -938,12 +939,47 @@ if (typeof browser !== 'undefined' && browser.webRequest && browser.webRequest.o
   });
 }
 
-// One reusable, inactive Marketplace helper tab. It loads the normal Facebook
+// One reusable, hidden Marketplace helper tab (desktop Firefox). It loads the normal Facebook
 // UI, never a private endpoint. Persist only tab IDs/page in session storage.
 const LOADER_SESSION_KEY='bazaar_marketplace_loader_v1';
 let loaderRecord=null,loaderInit=null,loaderQueue=Promise.resolve(),loaderWrite=Promise.resolve();
 const loaderEpoch=new Map();
 const loaderDelay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const loaderPermission={permissions:['tabHide']};
+async function hiddenLoaderStatus(){
+  try{
+    if(!browser.permissions?.contains)return 'helper_hide_unsupported';
+    if(browser.runtime?.getPlatformInfo&&(await browser.runtime.getPlatformInfo()).os==='android')return 'helper_hide_unsupported';
+    if(!await browser.permissions.contains(loaderPermission))return 'helper_hide_permission';
+    return typeof browser.tabs?.hide==='function'?'':'helper_hide_unsupported';
+  }catch(_){return 'helper_hide_unsupported';}
+}
+// A get() rejection alone does not mean a tab was closed. Retry, then
+// corroborate absence with the tab list before replacing a registered ID.
+async function readHelperTab(id){
+  for(let i=0;i<3;i++){
+    try{const tab=await browser.tabs.get(id);if(tab?.id===id)return {tab};}catch(_){}
+    if(i<2)await loaderDelay(150);
+  }
+  try{
+    const tabs=await browser.tabs.query({});
+    const tab=tabs.find(t=>t.id===id);
+    return tab?{tab}:{missing:true};
+  }catch(_){return {unavailable:true};}
+}
+async function hideHelper(record){
+  const first=await readHelperTab(record.worker);
+  if(!first.tab||first.tab.active||loaderRecord!==record)return false;
+  try{
+    if(first.tab.hidden!==true){
+      if(record.hidden===true)return false; // a manually shown helper is no longer ours
+      await browser.tabs.hide(record.worker);
+    }
+    const current=await readHelperTab(record.worker);
+    if(!current.tab||current.tab.active||current.tab.hidden!==true||loaderRecord!==record)return false;
+    record.hidden=true;await persistLoader(record);return true;
+  }catch(_){return false;}
+}
 async function initLoader() {
   if(loaderInit)return loaderInit;
   loaderInit=(async()=>{
@@ -951,8 +987,9 @@ async function initLoader() {
       const stored=await browser.storage.session?.get(LOADER_SESSION_KEY);
       const item=stored?.[LOADER_SESSION_KEY];
       if(Number.isInteger(item?.owner)&&Number.isInteger(item?.worker)&&loaderPage(item?.page)===item.page){
-        const tab=await browser.tabs.get(item.worker);
-        if(!tab.active&&(!tab.url||tab.url==='about:blank'||sameLoaderPage(tab.url,item.page)))loaderRecord=item;
+        // Keep validated session registration while Firefox is waking up;
+        // the next load rechecks the actual tab instead of assuming closure.
+        loaderRecord=item;
       }
     }catch(_){}
     return loaderRecord;
@@ -972,15 +1009,31 @@ async function persistLoader(record) {
   loaderWrite=write;await write;
 }
 async function releaseLoader(record,close=true) {
-  if(!record||loaderRecord?.worker!==record.worker)return;
-  await persistLoader(null);
+  if(!record||loaderRecord!==record)return true;
+  const found=await readHelperTab(record.worker);
+  if(loaderRecord!==record)return true;
+  if(found.missing){await persistLoader(null);return true;}
+  const worker=found.tab;
+  if(!worker){
+    // Do not unregister an unidentified helper and create a duplicate.
+    if(close)return false;
+    await persistLoader(null);return true;
+  }
   try {
-    const worker=await browser.tabs.get(record.worker);
-    // Never close a tab the user has activated or repurposed.
-    if(close&&!worker.active&&(!worker.url||worker.url==='about:blank'||sameLoaderPage(worker.url,record.page)||isFacebookPageOrigin(new URL(worker.url).origin)))
+    // A manually unhidden or activated helper belongs to the user now.
+    // A newly created unused blank is safe to remove if hiding failed.
+    const ownedBlank=!record.hidden&&worker.url==='about:blank';
+    const ownedHidden=worker.hidden===true&&(!worker.url||worker.url==='about:blank'||isFacebookPageOrigin(new URL(worker.url).origin));
+    if(close&&!worker.active&&(ownedBlank||ownedHidden)){
+      // Keep registration until removal succeeds or onRemoved confirms it.
       await browser.tabs.remove(record.worker);
-    else await browser.tabs.sendMessage(record.worker,{type:'MKP_LOADER_RELEASE_WORKER'},{frameId:0}).catch(()=>{});
-  }catch(_){}
+      if(loaderRecord===record)await persistLoader(null);
+    }else{
+      await persistLoader(null);
+      await loaderTabMessage(record.worker,{type:'MKP_LOADER_RELEASE_WORKER'});
+    }
+    return true;
+  }catch(_){return loaderRecord!==record;}
 }
 // Validate the requested search against the *current* top-frame content
 // script, not a MessageSender URL captured before Facebook's SPA navigation.
@@ -1010,7 +1063,7 @@ async function loaderRole(sender,msg={}) {
   const current=msg.pageUrl||tab?.url||sender.url;
   let trusted=false;
   try{trusted=isFacebookPageOrigin(new URL(sender.url||tab.url||current).origin);}catch(_){}
-  return {ok:true,worker:Boolean(trusted&&tab&&(sender.frameId===undefined||sender.frameId===0)&&!tab.active&&loaderRecord?.worker===tab.id&&sameLoaderPage(current,loaderRecord.page))};
+  return {ok:true,worker:Boolean(trusted&&tab&&(sender.frameId===undefined||sender.frameId===0)&&!tab.active&&loaderRecord?.worker===tab.id&&loaderRecord.hidden===true&&tab.hidden!==false&&sameLoaderPage(current,loaderRecord.page))};
 }
 function loaderOwner(msg,sender) {
   const tab=sender?.tab;
@@ -1037,63 +1090,122 @@ function requestLoaderStep(msg,sender) {
   const task=loaderQueue.catch(()=>{}).then(async()=>{
     await initLoader();
     if(!requested())return {ok:false,reason:'cancelled'};
-    if(loaderRecord?.worker===info.owner)return {ok:false,reason:'worker'};
+    if(loaderRecord?.worker===info.owner){
+      if(sender.tab?.active===true||sender.tab?.hidden===false)await releaseLoader(loaderRecord,false);
+      else return {ok:false,reason:'worker'};
+    }
     if(!browser.tabs?.create||!browser.tabs?.sendMessage)return {ok:false,reason:'tabs_unavailable'};
     let stage='owner_check';
     try{
       if(!await verifyLoaderOwner(info))return {ok:false,reason:'owner_search_changed'};
-      if(loaderRecord&&(loaderRecord.owner!==info.owner||!sameLoaderPage(loaderRecord.page,info.page)))await releaseLoader(loaderRecord);
+      const permissionIssue=await hiddenLoaderStatus();
+      if(permissionIssue)return {ok:false,reason:permissionIssue};
+      if(loaderRecord&&(loaderRecord.owner!==info.owner||!sameLoaderPage(loaderRecord.page,info.page)))
+        if(!await releaseLoader(loaderRecord))return {ok:false,reason:'helper_check_failed'};
       if(loaderRecord){
-        try{
-          const tab=await browser.tabs.get(loaderRecord.worker);
-          if(tab.active)await releaseLoader(loaderRecord,false);
-          // Keep a still-loading, not-yet-addressable tab for the next try.
-          else if(tab.url&&tab.url!=='about:blank'&&!sameLoaderPage(tab.url,info.page)&&tab.status==='complete')await releaseLoader(loaderRecord);
-        }catch(_){await persistLoader(null);}
+        const existing=loaderRecord;
+        const found=await readHelperTab(existing.worker);
+        if(!requested())return {ok:false,reason:'cancelled'};
+        if(loaderRecord!==existing){
+          if(!found.missing||loaderRecord)return {ok:false,reason:'helper_released'};
+        }else if(found.missing)await persistLoader(null);
+        else if(!found.tab)return {ok:false,reason:'helper_check_failed'};
+        else if(found.tab.active||found.tab.hidden===false&&existing.hidden)await releaseLoader(existing,false);
+        else if(found.tab.url&&found.tab.url!=='about:blank'&&!sameLoaderPage(found.tab.url,info.page)&&found.tab.status==='complete'){
+          if(!await releaseLoader(existing))return {ok:false,reason:'helper_check_failed'};
+        }else if(!await hideHelper(existing))return {ok:false,reason:'helper_hide_failed'};
       }
-      if(!loaderRecord){
+      async function navigateHiddenHelper(record){
+        stage='tab_navigation_failed';
+        for(let attempt=0;attempt<2;attempt++){
+          if(!requested()||loaderRecord!==record)return 'cancelled';
+          const current=await readHelperTab(record.worker);
+          if(!current.tab||current.tab.active||current.tab.hidden!==true)return 'helper_released';
+          try{await browser.tabs.update(record.worker,{url:record.launchUrl||record.page});return '';}catch(_){}
+        }
+        return 'tab_navigation_failed';
+      }
+      async function createHiddenHelper(){
+        if(!requested()||!await verifyLoaderOwner(info))return {reason:'cancelled'};
+        const issue=await hiddenLoaderStatus();
+        if(issue)return {reason:issue};
         stage='tab_create_failed';
         const options={url:'about:blank',active:false};
         if(Number.isInteger(info.windowId)&&info.windowId>=0)options.windowId=info.windowId;
         let tab;
         try{tab=await browser.tabs.create(options);}catch(error){
-          // Firefox Android and some window types reject the windowId option.
           if(!('windowId' in options))throw error;
           delete options.windowId;tab=await browser.tabs.create(options);
         }
         if(tab.active){
-          // Do not navigate or scroll a helper that Firefox unexpectedly opened active.
-          if(tab.url==='about:blank'||!tab.url)try{await browser.tabs.remove(tab.id);}catch(_){}
-          return {ok:false,reason:'helper_active'};
+          // Firefox unexpectedly focused the new blank: don't navigate it.
+          return {reason:'helper_active'};
         }
-        const record={owner:info.owner,worker:tab.id,page:info.page,launchUrl:info.launchUrl,blockPhotos:true};
+        const record={owner:info.owner,worker:tab.id,page:info.page,launchUrl:info.launchUrl,blockPhotos:true,hidden:false};
         await persistLoader(record);
-        if(!requested()||!await verifyLoaderOwner(info)){await releaseLoader(record);return {ok:false,reason:'cancelled'};}
-        stage='tab_navigation_failed';
-        // Updating the URL without an active flag preserves the inactive state.
-        try{await browser.tabs.update(tab.id,{url:info.launchUrl});}
-        catch(_){
-          await releaseLoader(record);
-          if(!requested()||!await verifyLoaderOwner(info))return {ok:false,reason:'cancelled'};
-          // Some Firefox configurations refuse navigating about:blank from
-          // an event page. Open the normal search directly, still inactive.
-          stage='tab_create_failed';
-          const direct=await browser.tabs.create({url:info.launchUrl,active:false});
-          if(direct.active)return {ok:false,reason:'helper_active'};
-          await persistLoader({...record,worker:direct.id});
-        }
+        stage='helper_hide_failed';
+        if(!requested()){await releaseLoader(record);return {reason:'cancelled'};}
+        if(!await hideHelper(record)){await releaseLoader(record);return {reason:'helper_hide_failed'};}
+        if(!requested()||!await verifyLoaderOwner(info)){await releaseLoader(record);return {reason:'cancelled'};}
+        // Navigate only after Firefox confirms the blank helper is hidden.
+        const reason=await navigateHiddenHelper(record);
+        if(reason){await releaseLoader(record);return {reason};}
+        return {record};
       }
-      const record=loaderRecord;
+      if(!loaderRecord){
+        const result=await createHiddenHelper();
+        if(!result.record)return {ok:false,reason:result.reason};
+      }
+      let record=loaderRecord;
+      let recreated=false,revived=0;
       const started=Date.now();
       let lastReason='helper_start_timeout',reloaded=false;
       // Heavy Facebook documents and mobile deferred tabs take longer than six
       // seconds. Poll a bounded time and keep a slow helper for the next click.
       for(let attempt=0;attempt<75&&Date.now()-started<45000;attempt++){
         if(!requested())return {ok:false,reason:'cancelled'};
-        if(loaderRecord?.worker!==record.worker)return {ok:false,reason:'helper_closed'};
-        stage='helper_closed';
-        const current=await browser.tabs.get(record.worker);
+        if(!record)return {ok:false,reason:'helper_released'};
+        stage='helper_check_failed';
+        const found=await readHelperTab(record.worker);
+        if(!requested())return {ok:false,reason:'cancelled'};
+        if(found.missing&&(!loaderRecord||loaderRecord===record)&&!recreated){
+          if(loaderRecord===record)await persistLoader(null);
+          recreated=true;
+          const result=await createHiddenHelper();
+          if(!result.record)return {ok:false,reason:result.reason};
+          record=result.record;revived=0;continue;
+        }
+        if(found.missing){
+          if(loaderRecord===record)await persistLoader(null);
+          return {ok:false,reason:'helper_closed'};
+        }
+        if(loaderRecord!==record)return {ok:false,reason:'helper_released'};
+        const current=found.tab;
+        if(!current)return {ok:false,reason:'helper_check_failed'};
         if(current.active){await releaseLoader(record,false);return {ok:false,reason:'helper_active'};}
+        if(current.hidden!==true){await releaseLoader(record,false);return {ok:false,reason:'helper_released'};}
+        if(current.discarded===true){
+          if(revived===0){
+            revived=1;
+            // Request a restore without focusing or unhiding the helper.
+            await navigateHiddenHelper(record);
+          }else if(++revived>4){
+            // A genuinely suspended tab can be replaced once; never keep
+            // opening duplicates if Firefox is unable to restore it.
+            if(recreated||!await releaseLoader(record))return {ok:false,reason:'helper_discarded'};
+            recreated=true;
+            const result=await createHiddenHelper();
+            if(!result.record)return {ok:false,reason:result.reason};
+            record=result.record;revived=0;
+          }
+          await loaderDelay(600);continue;
+        }
+        revived=0;
+        if(current.url==='about:blank'&&current.status==='complete'){
+          const reason=await navigateHiddenHelper(record);
+          if(reason)return {ok:false,reason};
+          await loaderDelay(600);continue;
+        }
         if(current.url&&current.url!=='about:blank'&&!sameLoaderPage(current.url,record.page)){
           if(current.status==='complete'&&Date.now()-started>2500){
             const reason=loaderRedirectReason(current.url);await releaseLoader(record);return {ok:false,reason};
@@ -1101,7 +1213,12 @@ function requestLoaderStep(msg,sender) {
         }else if(current.url!=='about:blank'||current.status==='complete'){
           stage='helper_connection';
           const reply=await loaderTabMessage(record.worker,{type:'MKP_LOADER_STEP_WORKER',pageUrl:record.page},24000);
-          if(!requested()||loaderRecord?.worker!==record.worker)return {ok:false,reason:'cancelled'};
+          if(!requested())return {ok:false,reason:'cancelled'};
+          if(loaderRecord!==record){
+            // A real closure while waiting for a reply can be repaired in the
+            // next poll. Activation/unhiding instead ends this load safely.
+            continue;
+          }
           if(reply?.ok){
             // On some Facebook layouts blocked images prevent initial card
             // rendering. Retry once with normal photos, not a private API.
@@ -1128,7 +1245,7 @@ function requestLoaderStep(msg,sender) {
       }
       return {ok:false,reason:lastReason};
     }catch(_){
-      if(loaderRecord?.owner===info.owner&&['tab_create_failed','tab_navigation_failed','helper_closed'].includes(stage))await releaseLoader(loaderRecord);
+      if(loaderRecord?.owner===info.owner&&['tab_create_failed','tab_navigation_failed','helper_hide_failed'].includes(stage))await releaseLoader(loaderRecord);
       return {ok:false,reason:stage};
     }
   });
@@ -1151,13 +1268,23 @@ if(typeof browser!=='undefined'&&browser.tabs){
   });
   browser.tabs.onActivated?.addListener(async ({tabId})=>{
     await initLoader();
-    if(loaderRecord?.worker===tabId)await releaseLoader(loaderRecord,false);
+    const record=loaderRecord;
+    if(record?.worker===tabId){
+      const {tab}=await readHelperTab(tabId);
+      if(tab&&(tab.active||tab.hidden===false))await releaseLoader(record,false);
+    }
   });
   browser.tabs.onUpdated?.addListener(async (id,change)=>{
-    if(!change.url)return;
+    if(!change.url&&change.hidden!==false)return;
     await initLoader();
     const record=loaderRecord;
-    if(!record||record.owner!==id)return;
+    if(!record)return;
+    if(record.worker===id&&record.hidden&&change.hidden===false){
+      const {tab}=await readHelperTab(id);
+      if(tab&&tab.hidden===false)await releaseLoader(record,false);
+      return;
+    }
+    if(record.owner!==id||!change.url)return;
     // Keep the helper through listing detail/back, but not unrelated searches.
     try{
       const url=new URL(change.url);
@@ -1168,6 +1295,13 @@ if(typeof browser!=='undefined'&&browser.tabs){
   });
 }
 
+if(typeof browser!=='undefined'&&browser.permissions?.onRemoved){
+  browser.permissions.onRemoved.addListener(async change=>{
+    if(!change.permissions?.includes('tabHide'))return;
+    await initLoader();
+    if(loaderRecord){loaderEpoch.set(loaderRecord.owner,(loaderEpoch.get(loaderRecord.owner)||0)+1);await releaseLoader(loaderRecord);}
+  });
+}
 const runtimeApi = typeof browser !== 'undefined' && browser.runtime ? browser.runtime : chrome.runtime;
 runtimeApi.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
@@ -3248,7 +3382,7 @@ ${buildArchiveIdentityJs()}
     const buttonLabel=rankLoading?'Loading '+rankLoadCycle+'/5…':'Load More';
     if(loadMoreBtn.textContent!==buttonLabel)loadMoreBtn.textContent=buttonLabel;
     loadMoreBtn.disabled=rankLoading;
-    loadMoreBtn.title=rankLoadNote||'Load up to five batches in a background Marketplace tab';
+    loadMoreBtn.title=rankLoadNote||'Load up to five batches in a hidden Marketplace tab';
     resultsBar.title=rankLoadNote||'Matching loaded Marketplace listings';
     if(mount&&rankedSection!==mount.before&&
       (rankedSection.parentElement!==mount.parent||rankedSection.nextSibling!==mount.before))mount.parent.insertBefore(rankedSection,mount.before);
@@ -3332,7 +3466,13 @@ ${buildArchiveIdentityJs()}
       tabs_unavailable:'Firefox did not make its background tab API available.',
       tab_create_failed:'Firefox could not open an inactive helper tab.',
       tab_navigation_failed:'Firefox could not navigate the helper tab.',
-      helper_closed:'The helper tab was closed or discarded.',
+      helper_closed:'Firefox confirmed the hidden helper tab is no longer present. Click Load More to start it again.',
+      helper_check_failed:'Firefox could not confirm the helper tab status; it may still be open. Click Load More to retry.',
+      helper_released:'The helper was released or made visible. Click Load More to start a new hidden helper.',
+      helper_discarded:'Firefox suspended the hidden helper and could not restore it. Click Load More to retry.',
+      helper_hide_permission:'Enable hidden background loading in Bazaar’s Firefox toolbar menu, then click Load More again.',
+      helper_hide_unsupported:'This Firefox version does not support hidden tabs. Use Load here if you want to load from the current page.',
+      helper_hide_failed:'Firefox could not hide the helper tab. Bazaar will not start a visible helper search.',
       helper_active:'The helper tab became active. Return to your original search and click Load More.',
       helper_start_timeout:'Facebook is taking too long to initialize the background tab. Click Load More again to reuse it.',
       helper_role_failed:'The background tab did not initialize Bazaar. Refresh Marketplace and try again.',
@@ -3352,7 +3492,7 @@ ${buildArchiveIdentityJs()}
     captureRankScroll();
     if(archiveIdentity&&archiveSuppressedKey===archiveIdentity.key){archiveSuppressedKey='';archiveDirty=true;}
     rankFreshIds.clear();rankFallbackAvailable=false;rankLoading=true;rankLoadCycle=1;
-    rankLoadNote='Loading more listings in a background tab…';renderRankedResults();queueRankFeedSave();
+    rankLoadNote='Loading more listings in a hidden background tab…';renderRankedResults();queueRankFeedSave();
     const valid=()=>token===rankLoadToken&&page===rankPageKey&&imageFilterActive();
     let completed=0,issue='',steps=0;
     const started=Date.now();
@@ -4821,6 +4961,11 @@ function buildPopupHtml(): string {
     <a class="secondary" href="https://www.messenger.com/marketplace" target="_blank" rel="noopener">Open Messenger</a>
     <label class="toggle-row"><input id="hide-reels" type="checkbox" checked /> Hide top Reels tab</label>
     <label class="toggle-row"><input id="hide-shipping" type="checkbox" checked /> Hide listings marked Ships to you</label>
+    <section class="settings" aria-labelledby="hidden-loader-title">
+      <h2 id="hidden-loader-title">Marketplace background loading</h2>
+      <button id="enable-hidden-loader" class="secondary" type="button" disabled>Enable hidden background loading</button>
+      <p id="hidden-loader-status" role="status">Allow Firefox to hide Bazaar’s helper tab from the tab strip.</p>
+    </section>
     <section class="settings" aria-labelledby="home-filters-title">
       <h2 id="home-filters-title">Facebook home feed</h2>
       <label class="toggle-row"><input id="hide-home-reels" type="checkbox" checked /> Hide Reels</label>
@@ -4920,6 +5065,30 @@ reelsToggle.onchange=async()=>{
   try { await browser.storage.local.set({bazaar_hide_reels:reelsToggle.checked}); }
   catch (_) { reelsToggle.checked=!reelsToggle.checked; }
 };
+const hiddenLoaderButton=document.getElementById('enable-hidden-loader');
+const hiddenLoaderStatus=document.getElementById('hidden-loader-status');
+async function refreshHiddenLoader(){
+  try{
+    if(!browser.permissions?.contains||!browser.permissions?.request||
+      browser.runtime?.getPlatformInfo&&(await browser.runtime.getPlatformInfo()).os==='android'){
+      hiddenLoaderButton.disabled=true;hiddenLoaderButton.textContent='Hidden loading unavailable';hiddenLoaderStatus.textContent='Hidden tabs are not supported here. Use Load here on Marketplace.';return;
+    }
+    const granted=await browser.permissions.contains({permissions:['tabHide']});
+    const unsupported=granted&&typeof browser.tabs?.hide!=='function';
+    hiddenLoaderButton.disabled=granted;
+    hiddenLoaderButton.textContent=unsupported?'Hidden loading unavailable':granted?'Hidden loading enabled':'Enable hidden background loading';
+    hiddenLoaderStatus.textContent=unsupported?'Hidden tabs are not supported here. Use Load here on Marketplace.':granted?'Load More will use a hidden helper tab.':'Allow Firefox to hide Bazaar’s helper tab from the tab strip.';
+  }catch(_){hiddenLoaderButton.disabled=true;hiddenLoaderStatus.textContent='Could not check hidden tab permission.';}
+}
+hiddenLoaderButton.onclick=async()=>{
+  try{
+    if(!await browser.permissions.request({permissions:['tabHide']})){
+      hiddenLoaderStatus.textContent='Permission not granted. No helper tab will open.';return;
+    }
+    await refreshHiddenLoader();
+  }catch(_){hiddenLoaderStatus.textContent='Hidden tabs are unavailable in this Firefox. Use Load here.';}
+};
+refreshHiddenLoader();
 const homeToggles=[
   ['hide-home-reels','bazaar_hide_home_reels'],
   ['hide-home-people','bazaar_hide_home_people'],
@@ -5273,7 +5442,7 @@ function buildHomeFeedCss(): string {
 
 
 function buildReadmeTxt(): string {
-  return `Bazaar Firefox Extension v1.4.6
+  return `Bazaar Firefox Extension v1.4.7
 ================================
 No Facebook developer account, Facebook API key, Google AI Studio or hosted web app is required.
 
@@ -5286,7 +5455,7 @@ Install for testing:
 6. Use the Map button to show the current listing's approximate location, Home ZIP and a selected listing area. City-center pins represent groups of listings, not seller addresses.
 
 Saved and navigation:
-- Load More keeps the current Marketplace tab in place. Bazaar opens/reuses one inactive helper tab on the same normal search, skips known listing IDs, and collects up to five new batches (a bounded catch-up may take longer). The helper avoids downloading Facebook CDN images while registered; photos for matching cards can load normally in your visible tab. Fresh cards show a bottom-right badge and stay at the top in discovery order until the next Load More, when older fresh cards return to distance order. Closing/disabling the search or opening the helper yourself releases it. If Facebook pauses background tabs, Bazaar reports the specific problem and offers the opt-in Load here (temporarily scrolls) action that restores your view after loading; background Load More itself never scrolls the visible page.
+- Load More keeps the current Marketplace tab in place. After you enable hidden background loading in the Firefox toolbar menu, Bazaar opens/reuses one hidden helper tab on the same normal search, skips known listing IDs, and collects up to five new batches (a bounded catch-up may take longer). Firefox may briefly show the new blank tab before hiding it. Unsupported browsers use the opt-in Load here fallback. The helper avoids downloading Facebook CDN images while registered; photos for matching cards can load normally in your visible tab. Fresh cards show a bottom-right badge and stay at the top in discovery order until the next Load More, when older fresh cards return to distance order. Closing/disabling the search or opening the helper yourself releases it. If Facebook pauses background tabs, Bazaar reports the specific problem and offers the opt-in Load here (temporarily scrolls) action that restores your view after loading; background Load More itself never scrolls the visible page.
 - Open a Marketplace listing to calculate its distance. Bazaar displays cached mileage and travel time after the seller on Facebook Saved (not on rows marked Sold), for the same Home ZIP for 30 days. Green <25, yellow 25–<50, orange 50–<75, red 75+ miles. Only the mileage is color-highlighted; the separator, tilde and time are plain text. Open previously calculated listings once to populate time if older records contain mileage only. A ~ marks an estimated route. No additional Facebook requests are made.
 - Enable Filter Marketplace images in the popout (or click Image filter beneath Bazaar). Existing search and tags determine which photos load. Nonmatching listing images use a black placeholder with white text reading Does not meet current tag filter criteria. Click the filter label again to restore the images. Firefox briefly holds unknown Facebook CDN image requests to allow classification; unknown or already-started requests may still load.
 - Ranked cards include a top-right Hide button. Bazaar invokes a recognizable native Facebook Hide control when available, otherwise hides the ID locally in tag results; Restore Bazaar-hidden clears only Bazaar's local hiding, not Facebook actions.

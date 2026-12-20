@@ -19,6 +19,8 @@ with zipfile.ZipFile(archive) as package:
     assert b'@media (pointer: coarse)' in package.read('popup.html')
 
     assert {'webRequest', 'webRequestBlocking'} <= set(manifest['permissions'])
+    assert 'tabHide' in manifest['optional_permissions'] and 'tabHide' not in manifest['permissions']
+    assert b'id="enable-hidden-loader"' in package.read('popup.html')
     assert 'https://*.fbcdn.net/*' in manifest['host_permissions']
     assert 'https://*.basemaps.cartocdn.com/*' in manifest['host_permissions']
     assert not any('tile.openstreetmap.org' in host for host in manifest['host_permissions'])

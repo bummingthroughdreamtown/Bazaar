@@ -97,3 +97,26 @@ controls.get('hide-home-reels').checked=false;await controls.get('hide-home-reel
 assert.equal(storage.bazaar_hide_home_reels,false);
 assert.equal(storage.bazaar_hide_home_people,false);
 console.log('Home feed popup fixture: saved preferences load and individual toggles persist.');
+
+// Test the optional permission flow in the real popup script, separately
+// from the background loader. No prompt occurs until the user clicks.
+let granted=false,allow=false,requests=0;
+browser.tabs={hide:async()=>{}};
+browser.runtime={getPlatformInfo:async()=>({os:'win'})};
+browser.permissions={
+  contains:async p=>{assert.deepEqual(Array.from(p.permissions),['tabHide']);return granted;},
+  request:async p=>{requests++;assert.deepEqual(Array.from(p.permissions),['tabHide']);granted=allow;return granted;}
+};
+controls.clear();
+vm.runInNewContext(popup,{browser,document:popupDoc,URL});
+await new Promise(resolve=>setImmediate(resolve));
+const enable=controls.get('enable-hidden-loader'),status=controls.get('hidden-loader-status');
+assert.equal(requests,0);assert.equal(enable.disabled,false);
+await enable.onclick();assert.equal(requests,1);assert.match(status.textContent,/not granted/i);
+allow=true;await enable.onclick();assert.equal(requests,2);assert.equal(enable.disabled,true);assert.match(enable.textContent,/enabled/i);
+browser.runtime.getPlatformInfo=async()=>({os:'android'});
+controls.clear();vm.runInNewContext(popup,{browser,document:popupDoc,URL});
+await new Promise(resolve=>setImmediate(resolve));
+assert.equal(controls.get('enable-hidden-loader').disabled,true);assert.match(controls.get('hidden-loader-status').textContent,/not supported/i);
+assert.equal(requests,2,'Android must not prompt for hidden tab permission');
+console.log('Hidden loading popup fixture: optional permission, explicit click, denial, approval and unsupported Android passed.');
