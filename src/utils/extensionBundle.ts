@@ -116,7 +116,7 @@ function buildManifestJson(): string {
     {
       manifest_version: 3,
       name: 'Bazaar for Firefox',
-      version: '1.4.7',
+      version: '1.4.8',
       description:
         'Firefox overlay for Facebook Marketplace with approximate drive times, pickup maps, favorite filters and local listing tools.',
       permissions: ['storage', 'activeTab', 'webRequest', 'webRequestBlocking'],
@@ -5219,11 +5219,11 @@ function buildHomeFeedJs(): string {
   const EXCLUDED='nav,[role="navigation"],[role="banner"],[role="dialog"],[role="menu"],[role="menuitem"],form,[contenteditable="true"],[role="comment"]';
   const BODY='[data-ad-preview="message"],[data-ad-comet-preview="message"],[data-testid="post_message"],[data-ad-rendering-role="story_message"],[data-testid="comment"],[aria-label^="Comment by"]';
   const HEADING='h1,h2,h3,h4,[role="heading"]';
-  const LABELS=HEADING+',a[href],span,abbr,button,[role="button"],[aria-label],[aria-labelledby],[title]';
+  const LABELS=HEADING+',a[href],[role="link"],span,abbr,button,[role="button"],[aria-label],[aria-labelledby],[title],[data-testid="story-subtitle"],[data-ad-rendering-role="timestamp"]';
   const HEADER='header,[data-testid="story-subtitle"],[data-ad-rendering-role="timestamp"],[data-ad-rendering-role="profile_name"]';
   const REELS=new Set(['reel','reels','reels and short videos','reels & short videos','reels and videos','suggested reels','reels for you']);
   const PEOPLE=new Set(['people you may know','suggested friends']);
-  const ADS=new Set(['sponsored','advertisement','advertisements','ads']);
+  const ADS=new Set(['ad','sponsored','advertisement','advertisements','ads']);
   const HOME_PATH=/^\/(?:home(?:\.php)?\/?)?$/i;
   const RESERVED=new Set(['reel','reels','watch','marketplace','groups','friends','gaming','feed','feeds','ads','help','settings','notifications','messages','photo','photo.php','video','videos','permalink.php','story.php','share','login','saved','l.php']);
   let ready=false,pending=null,lastPath=location.pathname,hidden=new Set();
@@ -5238,12 +5238,19 @@ function buildHomeFeedJs(): string {
     if(labelled)values.push(labelled.split(/\s+/).map(id=>document.getElementById(id)?.textContent||'').join(' '));
     return values.filter(v=>v&&String(v).length<=250).map(normalize).filter(v=>v&&v.length<=100);
   }
+  function adBadge(value){
+    // Facebook Home now uses "Ad" as well as "Sponsored". The metadata
+    // may include a separator and the accessible text for the globe icon.
+    // Accept an exact badge, not sentences advertising a product.
+    const parts=normalize(value).split(/[·•,]/).map(v=>v.trim());
+    if(parts.length>2||parts.length===2&&!/^(?:|public|shared with public|visible to the public|everyone)$/.test(parts[1]))return false;
+    return /^(?:ad|sponsored|advertisement|paidadvertisement)$/.test(parts[0].replace(/\s/g,''));
+  }
   function kind(node){
     for(const value of labels(node)){
       if(REELS.has(value))return 'reels';
       if(PEOPLE.has(value))return 'people';
-      // Facebook sometimes renders the English label as separate text spans.
-      if(ADS.has(value)||value.replace(/\s/g,'')==='sponsored')return 'ads';
+      if(ADS.has(value)||adBadge(value))return 'ads';
     }
     return '';
   }
@@ -5265,7 +5272,7 @@ function buildHomeFeedJs(): string {
     return /^\/(?:profile\.php|people\/[^/]+|pages\/[^/]+)/i.test(path)||
       (/^\/[a-z0-9._-]+\/?$/i.test(path)&&!RESERVED.has(path.slice(1).replace(/\/$/,'').toLowerCase()));
   }
-  function adLink(anchor){return /^\/ads\/(?:about|details)(?:\/|$)/i.test(fbPath(anchor));}
+  function adLink(anchor){return /^\/(?:ads\/(?:about|details)|about\/ads)(?:\/|$)/i.test(fbPath(anchor));}
   function outbound(anchor){
     try{
       const u=new URL(anchor.getAttribute('href')||'',location.origin);
@@ -5311,7 +5318,8 @@ function buildHomeFeedJs(): string {
     for(const n of markers){
       if(n.matches(BODY)){beforeBody=false;continue;}
       if(contentLabel(n,article))continue;
-      if(n.matches('a[href]')&&publisherLink(n))publisher=n;
+      if((n.matches('a[href]')&&publisherLink(n))||
+        (n.matches('[role="link"]')&&!n.matches('a[href]')&&n.closest(HEADING+', [data-ad-rendering-role="profile_name"]')))publisher=n;
       index++;
       const k=kind(n);
       if(!k)continue;
@@ -5324,12 +5332,22 @@ function buildHomeFeedJs(): string {
         // comments, nested/shared articles, or an organic username.
         const inHeader=!!n.closest(HEADER);
         let metadataGroup=false;
-        for(let p=n.parentElement,depth=0;publisher&&p&&p!==domain&&depth<5;p=p.parentElement,depth++){
-          if(p.contains(publisher)&&!p.querySelector(BODY)&&normalize(p.textContent).length<220){metadataGroup=true;break;}
+        for(let p=n.parentElement,depth=0;publisher&&p&&p!==domain&&depth<8;p=p.parentElement,depth++){
+          if(p.contains(publisher)&&!p.querySelector(BODY)&&normalize(p.textContent).length<300){metadataGroup=true;break;}
         }
-        const authorLabel=anchor&&publisherLink(anchor)&&!adLink(anchor);
-        if(!authorLabel&&labels(n).some(v=>v.replace(/\s/g,'')==='sponsored'||v==='advertisement')&&
-          (explicitDisclosure||inHeader||(n===domain&&headingLike)||(beforeBody&&metadataGroup&&index<60)))hasAds=true;
+        const authorLabel=(anchor&&publisherLink(anchor)&&!adLink(anchor))||
+          (publisher&&publisher.contains(n)&&!explicitDisclosure)||
+          !!n.closest('[data-ad-rendering-role="profile_name"]')||
+          // A publisher heading can be processed before its nested name link.
+          // Do not classify that heading itself as a badge.
+          (heading&&n!==domain&&!explicitDisclosure&&!n.closest('[data-testid="story-subtitle"],[data-ad-rendering-role="timestamp"]'));
+        // Some new layouts place the name and badge in separate header
+        // branches. Require a publisher, an early exact badge, and a distinct
+        // message body later in the same post before using that fallback.
+        const beforeMessage=beforeBody&&publisher&&index<70&&domain.querySelector(BODY)&&
+          !n.contains(publisher)&&!publisher.contains(n)&&!heading;
+        if(!authorLabel&&labels(n).some(adBadge)&&
+          (explicitDisclosure||inHeader||(n===domain&&headingLike)||(beforeBody&&index<70&&metadataGroup)||beforeMessage))hasAds=true;
       }
       if(!beforeBody)continue;
       if(k==='people'&&ev.friend&&(headingLike||index<45))reasons.add('people');
@@ -5427,7 +5445,7 @@ function buildHomeFeedJs(): string {
   }).catch(()=>{ready=true;scan();});
   const observer=new MutationObserver(schedule);
   observer.observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,
-    attributeFilter:['href','aria-label','aria-labelledby','role','title','data-pagelet','data-testid','data-ad-preview','data-ad-comet-preview']});
+    attributeFilter:['href','aria-label','aria-labelledby','role','title','data-pagelet','data-testid','data-ad-preview','data-ad-comet-preview','data-ad-rendering-role']});
   window.addEventListener('popstate',schedule);
   window.addEventListener('pageshow',schedule);
   // Facebook's SPA routing may change path without emitting popstate.
@@ -5442,7 +5460,7 @@ function buildHomeFeedCss(): string {
 
 
 function buildReadmeTxt(): string {
-  return `Bazaar Firefox Extension v1.4.7
+  return `Bazaar Firefox Extension v1.4.8
 ================================
 No Facebook developer account, Facebook API key, Google AI Studio or hosted web app is required.
 
@@ -5460,7 +5478,7 @@ Saved and navigation:
 - Enable Filter Marketplace images in the popout (or click Image filter beneath Bazaar). Existing search and tags determine which photos load. Nonmatching listing images use a black placeholder with white text reading Does not meet current tag filter criteria. Click the filter label again to restore the images. Firefox briefly holds unknown Facebook CDN image requests to allow classification; unknown or already-started requests may still load.
 - Ranked cards include a top-right Hide button. Bazaar invokes a recognizable native Facebook Hide control when available, otherwise hides the ID locally in tag results; Restore Bazaar-hidden clears only Bazaar's local hiding, not Facebook actions.
 - Marketplace results labeled Ships to you are hidden by default. Restore them with the Hide listings marked Ships to you checkbox in the toolbar. The open listing detail is never hidden.
-- Bazaar hides the top Reels navigation item by default. Use the Hide top Reels tab checkbox in the Firefox toolbar to restore it. On the Facebook home page only, it hides recognizable Reels, People You May Know modules and clearly labeled sponsored posts/ads by default. Use the three independent Facebook home feed checkboxes to restore them. This is a local visual filter; it does not prevent Facebook from fetching posts or guarantee detection of all ads.
+- Bazaar hides the top Reels navigation item by default. Use the Hide top Reels tab checkbox in the Firefox toolbar to restore it. On the Facebook home page only, it hides recognizable Reels, People You May Know modules and clearly labeled posts marked Ad or Sponsored by default. Use the three independent Facebook home feed checkboxes to restore them. This is a local visual filter; it does not prevent Facebook from fetching posts or guarantee detection of all ads.
 
 Android Firefox 140+:
 - Version 1.4.1 changes the old generic ID to a unique permanent ID for Mozilla signing. Disable any old copy before enabling this one. Settings and caches are separate; do not uninstall your old copy if you need its data. Future versions will keep this ID.

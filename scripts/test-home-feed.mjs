@@ -35,6 +35,33 @@ const ad=E('div',{role:'article'},E('div',{},author(),sponsor),bodyMessage('Spon
 const adCell=E('div',{'data-pagelet':'FeedUnit_0'},ad);
 const directAd=E('article',{},E('header',{},author(),E('a',{href:'/ads/about/'},'Sponsored')),bodyMessage('An advertisement'));
 const simpleAd=E('article',{'aria-label':'Sponsored'},bodyMessage('Product catalogue'));
+// The user screenshot shows the advertiser name above an "Ad · [globe]"
+// badge, before the post/video and Shop now card, not the old Sponsored text.
+const screenshotAd=E('article',{},E('div',{},
+  E('div',{},E('a',{href:'/alienspacesaver/'},'Alien Space Saver')),
+  E('div',{},E('span',{},'Ad'),E('span',{},' · '),E('span',{'aria-label':'Public'}))),
+  bodyMessage('Sale Ending Soon! 20% OFF ALIEN SPACE SAVERS!'),
+  E('video',{}),E('a',{href:'https://alienspacesaver.com/'},'Shop now'));
+const accessibleAd=E('div',{role:'article'},E('div',{},E('h2',{},author())),
+  E('div',{role:'link','aria-label':'Ad · Public'},E('span',{},'A'),E('span',{},'d')),
+  bodyMessage('Sale today'),E('video',{}));
+const metadataAd=E('article',{},E('div',{},author()),
+  E('div',{'data-ad-rendering-role':'timestamp'},'Ad · Public'),bodyMessage('A product'));
+const splitAd=E('article',{},E('div',{},author(),E('span',{},'A\u200Bd · ')),bodyMessage('A deal'));
+const directNewAd=E('article',{},E('header',{},E('h2',{},author()),E('a',{href:'/ads/about/?id=5'},'Ad ·')),
+  bodyMessage('This is an ad'));
+const roleLinkAd=E('article',{},E('div',{},E('h2',{},E('span',{role:'link'},'Advertiser')),E('div',{role:'link','aria-label':'Ad · Public'})),bodyMessage('Video ad'));
+const organicAdText=E('article',{},E('header',{},author()),bodyMessage('Ad'));
+const organicAdPhrase=E('article',{},E('header',{},author()),bodyMessage('Ad · Public'));
+const organicAdLoose=E('article',{},E('header',{},author()),label('Ad'));
+const organicAdName=E('article',{},E('header',{},E('a',{href:'/ad/'},'Ad')),bodyMessage('A person named Ad'));
+const organicRoleName=E('article',{},E('header',{},E('h2',{},E('span',{role:'link'},'Ad'))),bodyMessage('A person named Ad'));
+const organicAdComment=E('article',{},E('header',{},author()),bodyMessage('A normal post'),E('div',{role:'comment'},label('Ad')));
+const organicAdPhraseHeader=E('article',{},E('header',{},author(),label('Ad tips and news')),bodyMessage('A discussion'));
+const organicAdShared=E('article',{},E('header',{},author()),bodyMessage('Discussing an ad'),E('article',{},E('header',{},E('a',{href:'/ads/about/'},'Ad'))));
+const adVariants=[screenshotAd,accessibleAd,metadataAd,splitAd,directNewAd,roleLinkAd];
+const ordinaryAdVariants=[organicAdText,organicAdPhrase,organicAdLoose,organicAdName,organicRoleName,organicAdComment,organicAdPhraseHeader,organicAdShared];
+
 const ordinary=E('article',{},E('header',{},author()),bodyMessage('Sponsored'));
 const ordinaryLoose=E('article',{},E('div',{},author()),label('Sponsored'));
 const organicAuthor=E('article',{},E('header',{},E('a',{href:'/sponsored/'},label('Sponsored'))),bodyMessage('My ordinary post'));
@@ -47,6 +74,7 @@ const pymk=E('section',{},label('People you may know'),E('div',{},E('div',{},'Pe
 const ordinaryPeople=E('article',{},E('header',{},author()),bodyMessage('People you may know'),E('button',{},'Add friend'));
 const splitCell=E('div',{},adCell,ordinary);
 feed.append(splitCell,directAd,simpleAd,ordinaryLoose,organicAuthor,ordinaryLink,sharedAd,commentAd,reel,reelModule,pymk,ordinaryPeople);
+feed.append(...adVariants,...ordinaryAdVariants);
 const railAds=E('section',{},E('h3',{},'Sponsored'),E('a',{href:'https://example.com/product'},E('img',{}),'Product'));
 const railContacts=E('section',{},E('h3',{},'Contacts'),E('a',{href:'/friend/'},'Friend'));
 right.append(E('div',{},railAds,railContacts));
@@ -62,30 +90,31 @@ const ctx=vm.createContext({browser,document,location,URL,window:{addEventListen
 vm.runInContext(script,ctx);await Promise.resolve();await Promise.resolve();
 const hidden=n=>n.classList.contains(CLASS);
 const isConcealed=n=>Boolean(n.closest('.'+CLASS));
-for(const node of [adCell,directAd,simpleAd,reel,reelModule,pymk,railAds])assert(isConcealed(node),'Expected matching post/module to be concealed: '+node.textContent);
+for(const node of [adCell,directAd,simpleAd,reel,reelModule,pymk,railAds,...adVariants])assert(isConcealed(node),'Expected matching post/module to be concealed: '+node.textContent);
 assert(!hidden(splitCell),'Never hide a wrapper containing a normal post');
-for(const node of [ordinary,ordinaryLoose,organicAuthor,ordinaryLink,sharedAd,commentAd,ordinaryPeople,railContacts,nav,dialogAd,feed,main,right])assert(!isConcealed(node),'Ordinary or unrelated content must remain visible: '+node.textContent);
+for(const node of [ordinary,ordinaryLoose,organicAuthor,ordinaryLink,sharedAd,commentAd,ordinaryPeople,railContacts,nav,dialogAd,feed,main,right,...ordinaryAdVariants])assert(!isConcealed(node),'Ordinary or unrelated content must remain visible: '+node.textContent);
 const change=(key,value)=>listeners[0]({[key]:{newValue:value}},'local');
 change('bazaar_hide_home_ads',false);
 assert(!isConcealed(adCell)&&!isConcealed(simpleAd)&&!isConcealed(railAds));
+for(const node of adVariants)assert(!isConcealed(node),'Ad variants restore independently');
 assert(isConcealed(reel)&&isConcealed(pymk));
 change('bazaar_hide_home_people',false);assert(!isConcealed(pymk));assert(isConcealed(reel));
 change('bazaar_hide_home_reels',false);assert(!isConcealed(reel)&&!isConcealed(reelModule));
 for(const key of ['bazaar_hide_home_ads','bazaar_hide_home_people','bazaar_hide_home_reels'])change(key,true);
 // Incoming feed units are processed even when Facebook keeps mutating the DOM.
-const fresh=E('article',{},E('header',{},author(),E('span',{},'Sponsored')));
+const fresh=E('article',{},E('header',{},author(),E('span',{},'Ad · ')));
 feed.append(fresh);observe();observe();assert.equal(timers.length,1);timers.shift()();assert(isConcealed(fresh));
 // Reused card loses label and is restored rather than remaining hidden.
 fresh.children[0].children.splice(1,1);observe();timers.shift()();assert(!isConcealed(fresh));
 // Same document navigating into Marketplace, profile or a listing: restore
 // all hidden content and never touch articles on these other surfaces.
 for(const path of ['/marketplace/','/profile.php','/groups/123/','/watch/','/saved/','/reel/1/']){
-  location.pathname=path;interval();for(const node of [adCell,directAd,reel,reelModule,pymk,railAds])assert(!isConcealed(node),'Not home: '+path);
+  location.pathname=path;interval();for(const node of [adCell,directAd,reel,reelModule,pymk,railAds,...adVariants])assert(!isConcealed(node),'Not home: '+path);
   location.pathname='/';interval();assert(isConcealed(adCell)&&isConcealed(pymk));
 }
 location.origin='https://m.facebook.com';location.pathname='/home.php';interval();
 assert(isConcealed(adCell)&&isConcealed(pymk),'Mobile home.php route is eligible');
-console.log('Home feed fixture: complete sponsored cards, reel media and carousels, friend suggestions, right rail, independent toggles, mutation/recycled-card recovery, mobile home and SPA navigation passed.');
+console.log('Home feed fixture: Ad badges, sponsored cards, author/body preservation, reel media and carousels, friend suggestions, right rail, independent toggles, mutation/recycled-card recovery, mobile home and SPA navigation passed.');
 
 const controls=new Map();
 const popupDoc={getElementById(id){if(!controls.has(id))controls.set(id,{checked:true});return controls.get(id);}};
