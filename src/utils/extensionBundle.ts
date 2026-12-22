@@ -116,7 +116,7 @@ function buildManifestJson(): string {
     {
       manifest_version: 3,
       name: 'Bazaar for Firefox',
-      version: '1.4.9',
+      version: '1.4.10',
       description:
         'Firefox overlay for Facebook Marketplace with approximate drive times, pickup maps, favorite filters and local listing tools.',
       permissions: ['storage', 'activeTab', 'webRequest', 'webRequestBlocking'],
@@ -3351,7 +3351,7 @@ ${buildArchiveIdentityJs()}
     ).sort((a,b)=>{
       const af=rankFreshIds.has(a.id),bf=rankFreshIds.has(b.id);
       if(af!==bf)return af?-1:1;
-      if(af)return a.sequence-b.sequence;
+      // Sort each group by driving distance; retain discovery order for ties or unknown distances.
       const am=rankMiles(a),bm=rankMiles(b);
       return (am===null?Infinity:am)-(bm===null?Infinity:bm)||a.sequence-b.sequence;
     });
@@ -5594,7 +5594,7 @@ Install for testing:
 6. Use the Map button to show the current listing's approximate location, Home ZIP and a selected listing area. City-center pins represent groups of listings, not seller addresses.
 
 Saved and navigation:
-- Load More keeps the current Marketplace tab in place. After you enable hidden background loading in the Firefox toolbar menu, Bazaar opens/reuses one hidden helper tab on the same normal search, skips known listing IDs, and collects up to five new batches (a bounded catch-up may take longer). Firefox may briefly show the new blank tab before hiding it. Unsupported browsers use the opt-in Load here fallback. The helper avoids downloading Facebook CDN images while registered; photos for matching cards can load normally in your visible tab. Fresh cards show a bottom-right badge and stay at the top in discovery order until the next Load More, when older fresh cards return to distance order. Closing/disabling the search or opening the helper yourself releases it. If Facebook pauses background tabs, Bazaar reports the specific problem and offers the opt-in Load here (temporarily scrolls) action that restores your view after loading; background Load More itself never scrolls the visible page.
+- Load More keeps the current Marketplace tab in place. After you enable hidden background loading in the Firefox toolbar menu, Bazaar opens/reuses one hidden helper tab on the same normal search, skips known listing IDs, and collects up to five new batches (a bounded catch-up may take longer). Firefox may briefly show the new blank tab before hiding it. Unsupported browsers use the opt-in Load here fallback. The helper avoids downloading Facebook CDN images while registered; photos for matching cards can load normally in your visible tab. Fresh cards show a bottom-right badge and stay grouped at the top in closest-to-farthest order until the next Load More, when older fresh cards merge into the rest. Estimates reorder cards within their group as distances become available; unknown distances appear last in each group. Closing/disabling the search or opening the helper yourself releases it. If Facebook pauses background tabs, Bazaar reports the specific problem and offers the opt-in Load here (temporarily scrolls) action that restores your view after loading; background Load More itself never scrolls the visible page.
 - Open a Marketplace listing to calculate its distance. Bazaar displays cached mileage and travel time after the seller on Facebook Saved (not on rows marked Sold), for the same Home ZIP for 30 days. Green <25, yellow 25–<50, orange 50–<75, red 75+ miles. Only the mileage is color-highlighted; the separator, tilde and time are plain text. Open previously calculated listings once to populate time if older records contain mileage only. A ~ marks an estimated route. No additional Facebook requests are made.
 - Enable Filter Marketplace images in the popout (or click Image filter beneath Bazaar). Existing search and tags determine which photos load. Nonmatching listing images use a black placeholder with white text reading Does not meet current tag filter criteria. Click the filter label again to restore the images. Firefox briefly holds unknown Facebook CDN image requests to allow classification; unknown or already-started requests may still load.
 - Ranked cards include a top-right Hide button. Bazaar invokes a recognizable native Facebook Hide control when available, including in the existing hidden loader when the native card is still present. Cached cards without an available native control cannot be manually hidden by Bazaar.

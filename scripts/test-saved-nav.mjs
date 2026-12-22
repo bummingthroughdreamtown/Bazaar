@@ -613,14 +613,29 @@ ctx.sendBg=async msg=>{
   return {ok:true,items:[{...newItem,id:String(900+batches),location:batches%2?'Murfreesboro, TN':'Clarksville, TN',url:'https://www.facebook.com/marketplace/item/'+(900+batches)+'/'}],observed:1};
 };
 await filter.loadMoreRankResults();
-assert.deepEqual(Array.from(filter.sortedRankResults(),it=>it.id),['901','902','903','904','905','801','805','806','802','807','803'],'New cards retain discovery order; last batch merges into distance order');
+assert.deepEqual(Array.from(filter.sortedRankResults(),it=>it.id),['902','904','901','903','905','801','805','806','802','807','803'],'Fresh group sorts closest first; equal distances retain discovery order and previous group merges into ordinary distance order');
 assert.deepEqual(mainScrollWrites,[],'No foreground scrolling during the five background batches');
 assert.equal(batches,5,'Exactly five normal batches when each produces new listings');
 assert.equal(ctx.rankedGrid.querySelectorAll('.mkp-ext-ranked-fresh-label').length,5);
 assert(!filter.rankFreshIds.has('807'),'Clear old badges when a new batch opens');
 assert.equal(ctx.resultsCount.textContent,'11 Results');
 assert.equal(body.scrollTop,525);
-console.log('Fresh-load fixture: five background batches, first-seen order above sorted old cards, old badges cleared, no foreground scrolling.');
+// Unknown fresh distances remain within the fresh group, after known distances.
+// Simulate a later estimate, verify reordering, then restore the original fixture state.
+const delayedFresh=filter.rankSeen.get('905');
+const oldFreshLocation=delayedFresh.location;
+delayedFresh.location='Huntsville, AL';
+const delayedKey=filter.rankDistanceKey(delayedFresh);
+assert.equal(filter.sortedRankResults()[4].id,'905','Unknown fresh distance follows known fresh results');
+assert.equal(filter.sortedRankResults()[5].id,'801','Unknown fresh result still precedes old results');
+filter.rankDistances.set(delayedKey,{miles:5,at:Date.now()});
+filter.renderRankedResults();
+assert.equal(filter.sortedRankResults()[0].id,'905','A newly resolved closer distance moves the fresh card to the front');
+assert.match(ctx.rankedGrid.children[0].textContent,/Huntsville, AL~5 mi/);
+assert.equal(ctx.rankedGrid.querySelectorAll('.mkp-ext-ranked-fresh-label').length,5);
+delayedFresh.location=oldFreshLocation;filter.rankDistances.delete(delayedKey);
+filter.renderRankedResults();
+console.log('Fresh-load fixture: five background batches, distance order within fresh and old groups, stable ties, delayed distances, old badges cleared, no foreground loading scroll.');
 
 ctx.sendBg=async msg=>msg.type==='MKP_LOAD_MORE_STEP'?{ok:false,reason:'helper_unavailable'}:sendBeforeFive(msg);
 mainScrollWrites=[];await filter.loadMoreRankResults();
