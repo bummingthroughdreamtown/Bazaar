@@ -182,8 +182,8 @@ const ship=E('div',{role:'listitem'},E('a',{href:'/marketplace/item/502/'},'Lamp
 const shipSibling=E('div',{role:'listitem'},E('a',{href:'/marketplace/item/503/'},'Chair'),E('span',{},' SHIPS TO YOU '));
 const notShip=E('div',{role:'listitem'},E('a',{href:'/marketplace/item/504/'},'Does not ship to you'));
 shippingGrid.append(local,ship,shipSibling,notShip);body.append(shippingGrid);
-const shipSection=content.slice(content.indexOf('  function marketplaceListingId('),content.indexOf('  function scrapeListings()'));
-vm.runInContext('let hideShipping=true; function getActiveItemId(){return location.pathname.includes("/item/")?"502":null;}\n'+shipSection+'\nthis.shipTest={syncShippingFilter, setEnabled:(v)=>{hideShipping=v;},applyNativeImageFilter, matchesCriteria,renderFilterLabel,FILTER_IMAGE,FILTER_PLACEHOLDER,rememberRankResults,sortedRankResults,rankDistanceKey,rankDistances,rankCity,renderRankedResults,rankSeen,rankBadge,loadMoreRankResults,loadMoreHere,fallbackAllowed:()=>rankFallbackAvailable,pumpRankDistances,prepareRankPage,leaveRankPage,saveRankFeedNow,rankFeedSnapshot,rankCacheChecked,mergeRestoredRankFeed,restoreRankScroll,rankFreshIds,syncSearchArchive,flushSearchArchive,findNativeHideControl,hideRankedItem,restoreRankHidden,loadRankHiddenIndex,rankHiddenIds};',ctx);
+const shipSection=content.slice(content.indexOf('  // Learn only from the opened listing'),content.indexOf('  function scrapeListings()'));
+vm.runInContext('let hideShipping=true; function getActiveItemId(){return location.pathname.includes("/item/")?"502":null;}\n'+shipSection+'\nthis.shipTest={syncShippingFilter, setEnabled:(v)=>{hideShipping=v;},applyNativeImageFilter, matchesCriteria,renderFilterLabel,FILTER_IMAGE,FILTER_PLACEHOLDER,rememberRankResults,sortedRankResults,rankDistanceKey,rankDistances,rankCity,renderRankedResults,rankSeen,rankBadge,loadMoreRankResults,loadMoreHere,fallbackAllowed:()=>rankFallbackAvailable,pumpRankDistances,prepareRankPage,leaveRankPage,saveRankFeedNow,rankFeedSnapshot,rankCacheChecked,mergeRestoredRankFeed,restoreRankScroll,rankFreshIds,syncSearchArchive,flushSearchArchive,findNativeHideControl,hideRankedItem,loadShipOnlyIndex,knownShipOnly,isShipped,classifyDetailShipping,detailShippingEvidence};',ctx);
 let hidden=ctx.shipTest.syncShippingFilter();
 assert(hidden.has('502')&&hidden.has('503'));
 assert(!hidden.has('501')&&!hidden.has('504'));
@@ -202,6 +202,30 @@ location.pathname='/saved/';
 ctx.shipTest.syncShippingFilter();
 assert(!shipSibling.classList.contains('mkp-ext-shipping-hidden'),'Do not hide general Saved rows');
 console.log('Shipping fixture: exact badge and sibling detection, card filtering, toggle and detail safety passed.');
+// A city on the feed card is not evidence of pickup. Require the detail
+// shipping and arrival labels together, and reject pickup/mixed fulfillment.
+const shipLines=['Travertine lamp','$50','Ships for $14.03','Estimated arrival Dec 28 - Dec 31','Message','Details','Condition','New'];
+assert.equal(ctx.shipTest.classifyDetailShipping(shipLines),'ship');
+assert.equal(ctx.shipTest.classifyDetailShipping(['Lamp','$50','Glen Allen, VA','Details','Condition']),'');
+assert.equal(ctx.shipTest.classifyDetailShipping(shipLines.filter(line=>!line.startsWith('Estimated'))),'');
+assert.equal(ctx.shipTest.classifyDetailShipping([...shipLines,'Glen Allen, VA · Location is approximate']),'pickup');
+assert.equal(ctx.shipTest.classifyDetailShipping(['Lamp','Door pickup',...shipLines]),'pickup');
+assert.equal(ctx.shipTest.classifyDetailShipping(['Lamp','Details','Ships for $14.03','Estimated arrival Friday']),'');
+const shipDetail=E('div',{role:'dialog'},E('h1',{},'Travertine lamp'));
+shipDetail.innerText=shipLines.join('\n');body.append(shipDetail);
+location.pathname='/marketplace/item/502/';
+assert.equal(ctx.shipTest.detailShippingEvidence('502').kind,'ship');
+assert.equal(ctx.shipTest.detailShippingEvidence('wrong'),null);
+shipDetail.remove();location.pathname='/marketplace/search/';
+ctx.shipTest.loadShipOnlyIndex({'501':Date.now(),'504':Date.now()-91*86400000});
+assert(ctx.shipTest.knownShipOnly('501'));assert(!ctx.shipTest.knownShipOnly('504'));
+assert(ctx.shipTest.syncShippingFilter().has('501'),'Learned ship-only IDs hide cards with city labels');
+assert(local.classList.contains('mkp-ext-shipping-hidden'));
+ctx.shipTest.setEnabled(false);ctx.shipTest.syncShippingFilter();
+assert(!local.classList.contains('mkp-ext-shipping-hidden'),'Shipping toggle restores learned cards');
+ctx.shipTest.setEnabled(true);ctx.shipTest.loadShipOnlyIndex({});ctx.shipTest.syncShippingFilter();
+console.log('Shipping detail fixture: explicit fulfillment, pickup safety, exact ID, expiry, card collapse and toggle passed.');
+
 
 // Toolbar anchor: match Facebook's accessible menu label instead of layout classes.
 location.pathname='/marketplace/item/502/';
@@ -460,26 +484,33 @@ const rankedCard=ctx.rankedGrid.children[0];
 assert(rankedCard.querySelector('.mkp-ext-ranked-hide'));
 assert(!rankedCard.querySelector('a').querySelector('button'));
 const nativeHide=E('button',{'aria-label':'Hide listing'});let nativeHideClicks=0;
-nativeHide.click=()=>nativeHideClicks++;
+const notice=E('span',{},'Listing hidden');
+nativeHide.click=()=>{nativeHideClicks++;near.cell.append(notice);};
 near.cell.append(nativeHide);
 assert.equal(filter.findNativeHideControl('801'),nativeHide);
 await filter.hideRankedItem(records[2]);
 assert.equal(nativeHideClicks,1);
 assert(!filter.sortedRankResults().some(it=>it.id==='801'));
-assert(near.cell.classList.contains('mkp-ext-ranked-native-hidden'),'Hide native duplicate too');
-assert.match(ctx.resultsBar.title,/Hide requested on Facebook/);
-await filter.restoreRankHidden();
-assert(filter.sortedRankResults().some(it=>it.id==='801'));
-nativeHide.remove();
+assert(!near.cell.classList.contains('mkp-ext-ranked-native-hidden'),'Allow native feedback and Undo to be visible');
+assert.match(ctx.resultsBar.title,/Facebook hid the listing/);
+assert(filterSnapshots.some(msg=>msg.type==='MKP_NATIVE_HIDE_EVICT'&&msg.id==='801'));
+notice.remove();nativeHide.remove();
+filter.rememberRankResults([records[2]],cells);filter.rankSeen.get('801').sequence=2;filter.renderRankedResults();
+assert(filter.sortedRankResults().some(it=>it.id==='801'),'A later native result is not blocked by a local blacklist');
 assert(!filter.findNativeHideControl('802'));
+const baseHideSend=ctx.sendBg;
+ctx.sendBg=async msg=>msg.type==='MKP_LOADER_NATIVE_HIDE'?{ok:false,requested:false}:baseHideSend(msg);
 await filter.hideRankedItem(records[0]);
-assert(!filter.sortedRankResults().some(it=>it.id==='802'));
-assert.match(ctx.resultsBar.title,/Hidden in Bazaar only/);
-filter.loadRankHiddenIndex({'802':Date.now()});filter.renderRankedResults();
-assert(!filter.sortedRankResults().some(it=>it.id==='802'),'Stored ID hides a cached result');
-await filter.restoreRankHidden();
+assert(filter.sortedRankResults().some(it=>it.id==='802'),'Unavailable native control must not hide locally');
+assert.match(ctx.resultsBar.title,/Native Facebook Hide is unavailable/);
+ctx.sendBg=baseHideSend;
+filter.setEnabled(true);filter.loadShipOnlyIndex({'802':Date.now()});filter.renderRankedResults();
+assert(!filter.sortedRankResults().some(it=>it.id==='802'),'Verified ship-only ID filters restored or cached results');
+filter.setEnabled(false);filter.renderRankedResults();
+assert(filter.sortedRankResults().some(it=>it.id==='802'),'Shipping toggle restores verified listings');
+filter.setEnabled(true);filter.loadShipOnlyIndex({});filter.renderRankedResults();
 assert.equal(ctx.resultsCount.textContent,'4 Results');
-console.log('Hide fixture: native control delegation, independent link, local cached fallback and restore passed.');
+console.log('Hide fixture: native confirmation, original feedback, cache eviction, no local fallback and shipping filter on ranked results passed.');
 
 const newItem={id:'806',title:'New bike',price:90,location:'Clarksville, TN',url:'https://www.facebook.com/marketplace/item/806/'};
 filter.rememberRankResults([newItem],cells);
@@ -826,14 +857,16 @@ assert((await rankBg.updateSavedIndex({changes:[{id:'123456789012345',saved:true
 assert((await rankBg.updateSavedIndex({changes:[{id:'123456789012345',saved:false}]},mobileSender)).ok);
 console.log('Mobile Saved index updates persist and remove IDs.');
 
-const hideReplies=await Promise.all([
-  rankBg.rankHiddenAction({type:'MKP_RANK_HIDE',id:'9011'},searchSender),
-  rankBg.rankHiddenAction({type:'MKP_RANK_HIDE',id:'9012'},mobileSender),
+const opened=(id)=>({type:'MKP_SHIP_ONLY_UPDATE',id,shipOnly:true,pageUrl:'https://www.facebook.com/marketplace/item/'+id+'/'});
+const shipReplies=await Promise.all([
+  rankBg.updateShipOnly(opened('9011'),searchSender),
+  rankBg.updateShipOnly(opened('9012'),searchSender),
 ]);
-assert(hideReplies.every(x=>x.ok));
-assert.deepEqual(Object.keys(rankStorage.bazaar_rank_hidden_v1).sort(),['9011','9012']);
-assert(!(await rankBg.rankHiddenAction({type:'MKP_RANK_HIDE',id:'bad'},searchSender)).ok);
-assert(!(await rankBg.rankHiddenAction({type:'MKP_RANK_HIDE',id:'9013'},{...searchSender,url:'https://example.com/'})).ok);
-assert((await rankBg.rankHiddenAction({type:'MKP_RANK_RESTORE_HIDDEN'},searchSender)).ok);
-assert.deepEqual(Object.keys(rankStorage.bazaar_rank_hidden_v1),[]);
-console.log('Ranked Hide storage fixture: durable concurrent updates, trusted sender, numeric IDs, and restore passed.');
+assert(shipReplies.every(x=>x.ok));
+assert.deepEqual(Object.keys(rankStorage.bazaar_ship_only_v1).sort(),['9011','9012']);
+assert(!(await rankBg.updateShipOnly(opened('bad'),searchSender)).ok);
+assert(!(await rankBg.updateShipOnly(opened('9013'),{...searchSender,url:'https://example.com/'})).ok);
+assert(!(await rankBg.updateShipOnly({...opened('9013'),pageUrl:opened('9011').pageUrl},searchSender)).ok);
+assert((await rankBg.updateShipOnly({...opened('9011'),shipOnly:false},searchSender)).ok);
+assert.deepEqual(Object.keys(rankStorage.bazaar_ship_only_v1),['9012']);
+console.log('Verified shipping index fixture: serialized updates, trusted sender, same listing ID, pickup correction passed.');

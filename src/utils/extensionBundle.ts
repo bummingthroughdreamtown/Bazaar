@@ -116,7 +116,7 @@ function buildManifestJson(): string {
     {
       manifest_version: 3,
       name: 'Bazaar for Firefox',
-      version: '1.4.8',
+      version: '1.4.9',
       description:
         'Firefox overlay for Facebook Marketplace with approximate drive times, pickup maps, favorite filters and local listing tools.',
       permissions: ['storage', 'activeTab', 'webRequest', 'webRequestBlocking'],
@@ -770,31 +770,52 @@ function updateSavedIndex(msg,sender) {
   return task;
 }
 
-// User-initiated local hide for cached/ranked cards. Never infer Facebook
-// membership or hide anything on the server without a native control click.
-const RANK_HIDDEN_KEY='bazaar_rank_hidden_v1';
-let rankHiddenQueue=Promise.resolve();
-function rankHiddenAction(msg,sender) {
-  if(!archiveSender(sender)||!marketplaceFeedUrl(sender.url||sender.tab.url))return Promise.resolve({ok:false});
+// Store only the ID and timestamp of an opened, verified shipping-only item.
+const SHIP_ONLY_KEY='bazaar_ship_only_v1';
+let shipOnlyQueue=Promise.resolve();
+function updateShipOnly(msg,sender) {
   const id=String(msg.id||'');
-  if(msg.type==='MKP_RANK_HIDE'&&!/^\\d{1,30}$/.test(id))return Promise.resolve({ok:false});
-  const task=rankHiddenQueue.catch(()=>{}).then(async()=>{
-    const data=await browser.storage.local.get(RANK_HIDDEN_KEY);
-    const index=Object.fromEntries(Object.entries(data[RANK_HIDDEN_KEY]||{}).filter(([key,at])=>/^\\d{1,30}$/.test(key)&&Number.isFinite(at)));
-    if(msg.type==='MKP_RANK_HIDE'){
-      index[id]=Date.now();
-      const keys=Object.keys(index).sort((a,b)=>index[b]-index[a]);
-      for(const key of keys.slice(10000))delete index[key];
-      await browser.storage.local.set({[RANK_HIDDEN_KEY]:index});
-      return {ok:true,index};
-    }
-    if(msg.type==='MKP_RANK_RESTORE_HIDDEN'){
-      await browser.storage.local.set({[RANK_HIDDEN_KEY]:{}});
-      return {ok:true,index:{}};
-    }
-    return {ok:false};
+  if(!archiveSender(sender)||!/^\\d{1,30}$/.test(id)||typeof msg.shipOnly!=='boolean')return Promise.resolve({ok:false});
+  try{
+    const page=new URL(msg.pageUrl),origin=new URL(sender.url||sender.tab.url).origin;
+    if(page.origin!==origin||!new RegExp('^/marketplace/item/'+id+'(?:/|$)').test(page.pathname))return Promise.resolve({ok:false});
+  }catch(_){return Promise.resolve({ok:false});}
+  const task=shipOnlyQueue.catch(()=>{}).then(async()=>{
+    const data=await browser.storage.local.get(SHIP_ONLY_KEY);
+    const index=Object.fromEntries(Object.entries(data[SHIP_ONLY_KEY]||{}).filter(([key,at])=>/^\\d{1,30}$/.test(key)&&Number.isFinite(at)&&Date.now()-at<90*86400000));
+    if(msg.shipOnly)index[id]=Date.now();else delete index[id];
+    for(const key of Object.keys(index).sort((a,b)=>index[b]-index[a]).slice(10000))delete index[key];
+    await browser.storage.local.set({[SHIP_ONLY_KEY]:index});return {ok:true,index};
   }).catch(()=>({ok:false}));
-  rankHiddenQueue=task;return task;
+  shipOnlyQueue=task;return task;
+}
+
+// Refresh cached metadata after an observed Facebook Hide, not a blacklist.
+async function evictNativeHidden(msg,sender) {
+  const identity=rankFeedSender(msg,sender),id=String(msg.id||'');
+  if(!identity||!/^\\d{1,30}$/.test(id))return {ok:false};
+  const tab=identity.tab,previous=rankFeedWrites.get(tab)||Promise.resolve();
+  const sessionTask=previous.catch(()=>{}).then(async()=>{
+    const feeds=await getRankFeeds(tab);
+    await setRankFeeds(tab,feeds.map(feed=>({...feed,items:feed.items.filter(item=>item.id!==id),freshIds:(feed.freshIds||[]).filter(value=>value!==id),
+      scroll:feed.scroll?.anchorId===id?{...feed.scroll,anchorId:''}:feed.scroll})));
+  });
+  rankFeedWrites.set(tab,sessionTask);
+  sessionTask.finally(()=>{if(rankFeedWrites.get(tab)===sessionTask)rankFeedWrites.delete(tab);}).catch(()=>{});
+  const archiveTask=searchArchiveQueue.catch(()=>{}).then(async()=>{
+    const stored=await browser.storage.local.get(SEARCH_ARCHIVE_KEY);
+    const entries=Array.isArray(stored[SEARCH_ARCHIVE_KEY])?stored[SEARCH_ARCHIVE_KEY]:[];
+    const next=[];let changed=false;
+    for(const entry of entries){
+      const rows=await decodeArchiveRows(entry.payload),kept=rows.filter(row=>String(row[0])!==id);
+      if(kept.length===rows.length){next.push(entry);continue;}
+      changed=true;
+      if(kept.length){const payload=await encodeArchiveRows(kept);next.push({...entry,count:kept.length,payload,bytes:archiveBytes(payload)});}
+    }
+    if(changed)await browser.storage.local.set({[SEARCH_ARCHIVE_KEY]:next});
+  });
+  searchArchiveQueue=archiveTask;
+  try{await Promise.all([sessionTask,archiveTask]);return {ok:true};}catch(_){return {ok:false};}
 }
 
 const CARTO_KEY_STORAGE = 'bazaar_carto_api_key';
@@ -1076,6 +1097,18 @@ function loaderOwner(msg,sender) {
     return {owner:tab.id,page,launchUrl:launch.href,windowId:tab.windowId};
   }catch(_){return null;}
 }
+async function requestLoaderNativeHide(msg,sender) {
+  const info=loaderOwner(msg,sender),id=String(msg.id||'');
+  if(!info||!/^\\d{1,30}$/.test(id))return {ok:false,requested:false};
+  await initLoader();
+  const record=loaderRecord;
+  if(!record||record.owner!==info.owner||!sameLoaderPage(record.page,info.page)||!await verifyLoaderOwner(info))return {ok:false,requested:false};
+  const {tab}=await readHelperTab(record.worker);
+  if(loaderRecord!==record||!tab||tab.active||tab.hidden!==true||tab.discarded||!sameLoaderPage(tab.url,record.page))return {ok:false,requested:false};
+  const reply=await loaderTabMessage(record.worker,{type:'MKP_LOADER_NATIVE_HIDE_WORKER',id,pageUrl:record.page},5000);
+  // No retry after a request may have reached Facebook.
+  return {...reply,requested:reply?.requested===true||reply?.reason==='message_timeout'};
+}
 function loaderRedirectReason(url) {
   try {
     const path=new URL(url).pathname;
@@ -1309,6 +1342,7 @@ runtimeApi.onMessage.addListener((msg, _sender, sendResponse) => {
   if(msg.type==='MKP_LOADER_ROLE'){loaderRole(_sender,msg).then(sendResponse);return true;}
   if(msg.type==='MKP_LOAD_MORE_STEP'){requestLoaderStep(msg,_sender).then(sendResponse);return true;}
   if(msg.type==='MKP_LOADER_RELEASE'){requestLoaderRelease(_sender).then(sendResponse);return true;}
+  if(msg.type==='MKP_LOADER_NATIVE_HIDE'){requestLoaderNativeHide(msg,_sender).catch(()=>({ok:false,requested:false})).then(sendResponse);return true;}
   if (msg.type === 'MKP_IMAGE_FILTER_STATE') {
     sendResponse(configureImageGate(msg,_sender));
     return false;
@@ -1325,7 +1359,8 @@ runtimeApi.onMessage.addListener((msg, _sender, sendResponse) => {
     searchArchiveAction(msg,_sender).then(sendResponse);return true;
   }
 
-  if(msg.type==='MKP_RANK_HIDE'||msg.type==='MKP_RANK_RESTORE_HIDDEN'){rankHiddenAction(msg,_sender).then(sendResponse);return true;}
+  if(msg.type==='MKP_SHIP_ONLY_UPDATE'){updateShipOnly(msg,_sender).then(sendResponse);return true;}
+  if(msg.type==='MKP_NATIVE_HIDE_EVICT'){evictNativeHidden(msg,_sender).then(sendResponse);return true;}
   if(msg.type==='MKP_SAVED_INDEX_UPDATE'){updateSavedIndex(msg,_sender).then(sendResponse);return true;}
 
   if (msg.type === 'MKP_RANK_CITY_DISTANCE') {
@@ -1902,7 +1937,6 @@ function buildOverlayCss(): string {
 .mkp-ext-ranked-hide { position:absolute;top:8px;right:8px;z-index:3;width:34px;height:34px;display:grid;place-items:center;box-sizing:border-box;padding:0;border:1px solid rgba(255,255,255,.5);border-radius:50%;background:rgba(15,23,42,.8);color:#fff;font:600 23px/1 system-ui,sans-serif;cursor:pointer; }
 .mkp-ext-ranked-hide:hover,.mkp-ext-ranked-hide:focus-visible { background:#172033;outline:2px solid #fff;outline-offset:1px; }
 @media (pointer:coarse) { .mkp-ext-ranked-hide { width:44px;height:44px; } }
-.mkp-ext-restore-hidden[hidden] { display:none !important; }
 .mkp-ext-saved-outline { outline:2px solid #d2a528 !important;outline-offset:-2px !important; }
 .mkp-ext-ranked-card.mkp-ext-saved-outline,.mkp-ext-card.mkp-ext-saved-outline { border-color:#d2a528 !important; }
 .mkp-ext-ranked-photo-wrap { position:relative; }
@@ -1964,7 +1998,7 @@ function buildContentJs(): string {
   const SHIPPING_KEY = 'bazaar_hide_shipping';
   const SEARCH_ARCHIVE_PREF='bazaar_search_archive_enabled_v1';
   const SAVED_INDEX_KEY='bazaar_saved_item_index_v1';
-  const RANK_HIDDEN_KEY='bazaar_rank_hidden_v1';
+  const SHIP_ONLY_KEY='bazaar_ship_only_v1';
   let hideShipping=true;
   let hiddenShippingCount=0;
   const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
@@ -2020,10 +2054,10 @@ ${buildArchiveIdentityJs()}
 
   function loadState(cb) {
     if (!extApi) { cb(); return; }
-    extApi.storage.local.get([STORAGE_KEY,SHIPPING_KEY,SEARCH_ARCHIVE_PREF,SAVED_INDEX_KEY,RANK_HIDDEN_KEY]).then((data) => {
+    extApi.storage.local.get([STORAGE_KEY,SHIPPING_KEY,SEARCH_ARCHIVE_PREF,SAVED_INDEX_KEY,SHIP_ONLY_KEY]).then((data) => {
       hideShipping=data[SHIPPING_KEY]!==false;
       loadSavedIndex(data[SAVED_INDEX_KEY]);
-      loadRankHiddenIndex(data[RANK_HIDDEN_KEY]);
+      loadShipOnlyIndex(data[SHIP_ONLY_KEY]);
       if (data && data[STORAGE_KEY]) state = Object.assign({}, state, data[STORAGE_KEY]);
       if(data[SEARCH_ARCHIVE_PREF]!==undefined)state.searchCacheEnabled=data[SEARCH_ARCHIVE_PREF]===true;
       if(state.home&&state.home.locationSchema!==2)state.home={...state.home,locationSchema:0};
@@ -2480,6 +2514,11 @@ ${buildArchiveIdentityJs()}
       error: '',
     });
     const listing = currentListing;
+    if(!forceLocationText&&knownShipOnly(itemId)){
+      currentListing.status='ship_only';
+      currentListing.error='Bazaar confirmed shipping-only delivery. This listing will be excluded when the shipping filter is enabled.';
+      updateView();return;
+    }
     updateView();
 
     if ((!Number.isFinite(loc.lat) || !Number.isFinite(loc.lng)) && loc.locationText) {
@@ -2532,7 +2571,74 @@ ${buildArchiveIdentityJs()}
     updateView();
   }
 
-  // Hide only Marketplace listing cards with an explicit "Ships to you" label.
+  // Learn only from the opened listing, never its search-card city or seller description.
+  const shipOnlyIds=new Map();
+  let detailShippingTimer=null,detailShippingCandidate='',detailShippingLastId='',detailShippingLastTitle='';
+  function loadShipOnlyIndex(index) {
+    shipOnlyIds.clear();
+    for(const [id,at] of Object.entries(index||{}))if(/^\\d{1,30}$/.test(id)&&Number.isFinite(at))shipOnlyIds.set(id,at);
+  }
+  function knownShipOnly(id) {const at=shipOnlyIds.get(id);return Number.isFinite(at)&&Date.now()-at<90*86400000;}
+  function isShipped(item) {return Boolean(item.shipped||knownShipOnly(item.id));}
+  function classifyDetailShipping(lines) {
+    const normalized=lines.map(line=>String(line).replace(/\\s+/g,' ').trim()).filter(Boolean);
+    const cutoff=normalized.findIndex(line=>/^(?:similar listings|you may also like|more from this seller|recommended for you)$/i.test(line));
+    const relevant=cutoff<0?normalized:normalized.slice(0,cutoff);
+    const details=relevant.findIndex(line=>/^details$/i.test(line));
+    if(details<0)return '';
+    const header=relevant.slice(0,details);
+    // Only positive pickup signals override shipping. A city that's merely
+    // listed on the search card, or the absence of a map, is not sufficient.
+    if(relevant.some(line=>/^(?:meetup preferences|public meetup|door pickup|door drop[- ]?off|local pickup|pickup available|pick up in person|listed(?: [^\\n]{1,75})? in .+)$/i.test(line))||
+      relevant.some(line=>/^(?:.*[·•]\\s*)?location is approximate$/i.test(line)))return 'pickup';
+    const ships=header.some(line=>/^ships for\\s+\\$\\s*[\\d,.]+$|^(?:free shipping|ships to you|shipping only)$/i.test(line));
+    const arrival=header.some(line=>/^estimated arrival\\b.+/i.test(line)||/^estimated delivery\\b.+/i.test(line));
+    return ships&&arrival?'ship':'';
+  }
+  function detailShippingEvidence(id) {
+    if(!id||getActiveItemId()!==id)return null;
+    const visible=node=>node&&node.getClientRects().length&&!node.closest('[hidden],[aria-hidden="true"],.mkp-ext-panel,.mkp-ext-ranked-results');
+    const dialogs=Array.from(document.querySelectorAll('[role="dialog"]')).filter(visible);
+    const headings=Array.from(document.querySelectorAll('h1,[role="heading"]')).filter(node=>visible(node)&&(node.tagName==='H1'||node.getAttribute('aria-level')==='1')&&(!dialogs.length||dialogs.some(dialog=>dialog.contains(node))));
+    if(headings.length!==1)return null;
+    const heading=headings[0],title=String(heading.innerText||heading.textContent||'').trim();
+    if(!title)return null;
+    // Don't attribute a preceding listing's still-visible DOM to the new ID.
+    if(detailShippingLastId&&id!==detailShippingLastId&&title===detailShippingLastTitle)return null;
+    let evidence='';
+    for(let root=heading.parentElement,depth=0;root&&root!==document.body&&depth<14;root=root.parentElement,depth++){
+      if(root.matches('header,nav,[role="navigation"],[role="banner"]'))break;
+      const lines=String(root.innerText||root.textContent||'').split(/\\n+/);
+      const kind=classifyDetailShipping(lines);
+      if(kind==='pickup'){evidence=kind;break;}
+      if(kind==='ship')evidence=kind;
+      if(root.matches('main,[role="main"],[role="dialog"]'))break;
+    }
+    detailShippingLastId=id;detailShippingLastTitle=title;
+    return evidence?{id,title,kind:evidence}:null;
+  }
+  function observeDetailShipping() {
+    const id=getActiveItemId(),evidence=detailShippingEvidence(id);
+    const candidate=evidence?JSON.stringify(evidence):'';
+    if(candidate===detailShippingCandidate)return;
+    if(detailShippingTimer!==null)clearTimeout(detailShippingTimer);
+    detailShippingTimer=null;detailShippingCandidate=candidate;
+    if(!evidence||knownShipOnly(id)===(evidence.kind==='ship'))return;
+    // React may initially render postage before its pickup section. Wait for
+    // stable evidence and recheck the same ID, heading, and fulfillment state.
+    detailShippingTimer=setTimeout(()=>{
+      detailShippingTimer=null;
+      if(getActiveItemId()!==id||JSON.stringify(detailShippingEvidence(id))!==candidate){detailShippingCandidate='';return;}
+      const shipOnly=evidence.kind==='ship';
+      if(shipOnly)shipOnlyIds.set(id,Date.now());else shipOnlyIds.delete(id);
+      sendBg({type:'MKP_SHIP_ONLY_UPDATE',id,shipOnly,pageUrl:location.href}).then(reply=>{
+        if(!reply?.ok)detailShippingCandidate='';
+      });
+      if(getActiveItemId()===id&&(!currentListing||!currentListing.manualLocation))resolveCurrentListingDrive();
+    },1500);
+  }
+
+  // Hide cards with a shipping label or a verified shipping-only detail ID.
   // No requests to Facebook are made; this works on the rows already rendered.
   function marketplaceListingId(anchor) {
     try {
@@ -2662,7 +2768,7 @@ ${buildArchiveIdentityJs()}
         const root=listingCardRoot(anchor,id);
         const cell=nativeResults?shippingLayoutCell(root,id):root;
         if(nativeResults)cells.add(cell);
-        if (!hasShippingLabel(cell) && !hasShippingLabel(root) && !hasShippingLabel(anchor)) continue;
+        if (!knownShipOnly(id) && !hasShippingLabel(cell) && !hasShippingLabel(root) && !hasShippingLabel(anchor)) continue;
         ids.add(id);
         if (nativeResults) desired.add(cell);
       }
@@ -2915,7 +3021,7 @@ ${buildArchiveIdentityJs()}
 
   // Ranked tag results are an in-page section, separate from React's managed
   // cards. Native cards are only concealed after the ranked section is mounted.
-  const rankSeen=new Map(),rankDistances=new Map(),rankCards=new Map(),rankFreshIds=new Set(),rankHiddenIds=new Set();
+  const rankSeen=new Map(),rankDistances=new Map(),rankCards=new Map(),rankFreshIds=new Set();
   let rankGateBlocked=new Set();
   let rankPageKey='',rankRenderSig='',rankWorker=false,rankLoadToken=0,rankLoading=false,rankLoadNote='',rankLoadCycle=0;
   let rankFallbackAvailable=false,rankFallbackLoading=false;
@@ -2931,7 +3037,7 @@ ${buildArchiveIdentityJs()}
   let archiveListBusy=false,archiveListAt=0,archiveStartedAt=0;
   function archiveMatches(identity) {
     return Array.from(rankSeen.values()).filter(it=>
-      (!hideShipping||!it.shipped)&&matchesCriteria(it.title+' '+it.location,identity));
+      (!hideShipping||!isShipped(it))&&matchesCriteria(it.title+' '+it.location,identity));
   }
   function archiveLabel(identity) {
     const native=new URL(identity.page).searchParams.get('query');
@@ -3061,7 +3167,7 @@ ${buildArchiveIdentityJs()}
     const all=Array.from(rankSeen.values());
     const criteria=activeCriteria();
     // Preserve matching cards first if a particularly large feed must be capped.
-    const priority=all.filter(it=>(!hideShipping||!it.shipped)&&matchesCriteria(it.title+' '+it.location,criteria));
+    const priority=all.filter(it=>(!hideShipping||!isShipped(it))&&matchesCriteria(it.title+' '+it.location,criteria));
     const matched=new Set(priority.map(it=>it.id));
     const cachedItems=[...priority.filter(it=>rankFreshIds.has(it.id)),...priority.filter(it=>!rankFreshIds.has(it.id)),...all.filter(it=>!matched.has(it.id))].slice(0,1500);
     const keys=new Set(cachedItems.map(rankDistanceKey).filter(Boolean));
@@ -3190,51 +3296,58 @@ ${buildArchiveIdentityJs()}
     const record=rankDistances.get(rankDistanceKey(item));
     return record&&Number.isFinite(record.miles)&&record.miles>=0?record.miles:null;
   }
-  function loadRankHiddenIndex(index) {
-    rankHiddenIds.clear();
-    for(const [id,at] of Object.entries(index||{}))if(/^\\d{1,30}$/.test(id)&&Number.isFinite(at))rankHiddenIds.add(id);
-  }
-  function updateRestoreHiddenButton() {
-    if(typeof restoreHiddenBtn==='undefined')return;
-    restoreHiddenBtn.hidden=!imageFilterActive()||rankHiddenIds.size===0;
-    restoreHiddenBtn.textContent='Restore Bazaar-hidden ('+rankHiddenIds.size+')';
-  }
-  function findNativeHideControl(id) {
-    const cell=rankNativeCells.get(id);
+  function findNativeHideControl(id,cell=rankNativeCells.get(id)) {
     if(!cell?.isConnected)return null;
     const ids=listingIdsIn(cell);
     if(ids.size!==1||!ids.has(id))return null;
     const candidates=Array.from(cell.querySelectorAll('button,[role="button"]')).filter(node=>{
       if(node.disabled||node.getAttribute('aria-disabled')==='true'||node.closest('[hidden],[aria-hidden="true"],[role="dialog"],[role="menu"]'))return false;
-      const label=String(node.getAttribute('aria-label')||node.getAttribute('title')||node.textContent||'').trim().replace(/\\s+/g,' ');
-      return /^(?:hide|hide (?:this )?(?:listing|item|product))$/i.test(label);
+      return [node.getAttribute('aria-label'),node.getAttribute('title'),node.textContent].some(label=>/^(?:hide|hide (?:this )?(?:listing|item|product))$/i.test(String(label||'').trim().replace(/\\s+/g,' ')));
     });
     // A single unambiguous, native listing action is safe to delegate to.
     return candidates.length===1?candidates[0]:null;
   }
-  async function hideRankedItem(item) {
-    if(!imageFilterActive()||rankHiddenIds.has(item.id))return;
-    const native=findNativeHideControl(item.id);
-    let requested=false;
-    if(native){
-      try{native.click();requested=true;}catch(_){}
-    }
-    rankHiddenIds.add(item.id);
-    rankLoadNote=requested?'Hide requested on Facebook; also hidden in Bazaar.':'Hidden in Bazaar only — no native Facebook Hide control is available for this result.';
-    renderRankedResults();if(state.open)updateView();
-    const response=await sendBg({type:'MKP_RANK_HIDE',id:item.id});
-    if(response?.ok&&response.index){loadRankHiddenIndex(response.index);renderRankedResults();if(state.open)updateView();}
+  function nativeHiddenNotice(cell) {
+    return Boolean(cell&&Array.from(cell.querySelectorAll('span,div,p')).some(node=>/^(?:listing hidden|item hidden|you hid this listing|you have hidden this listing)$/i.test(String(node.textContent||'').trim())));
   }
-  async function restoreRankHidden() {
-    rankHiddenIds.clear();rankLoadNote='Bazaar-hidden listings restored. Facebook Hide actions are unchanged.';
-    renderRankedResults();if(state.open)updateView();
-    const response=await sendBg({type:'MKP_RANK_RESTORE_HIDDEN'});
-    if(response?.ok&&response.index){loadRankHiddenIndex(response.index);renderRankedResults();if(state.open)updateView();}
+  async function clickNativeHide(id,cell,allowed=()=>true) {
+    const native=findNativeHideControl(id,cell);
+    if(!native||!allowed())return {ok:false,requested:false};
+    try{native.click();}catch(_){return {ok:false,requested:false};}
+    // The click alone is not confirmation. Wait for native removal or the
+    // native hidden notice, preserving Facebook's own feedback/Undo.
+    for(let i=0;i<10;i++){
+      if(!allowed())return {ok:false,requested:true};
+      if(!cell.isConnected||!listingIdsIn(cell).has(id)||nativeHiddenNotice(cell))return {ok:true,requested:true};
+      await new Promise(resolve=>setTimeout(resolve,200));
+    }
+    return {ok:false,requested:true};
+  }
+  const nativeHidePending=new Set();
+  async function hideRankedItem(item) {
+    if(!imageFilterActive()||nativeHidePending.has(item.id))return;
+    const page=rankPageKey,cell=rankNativeCells.get(item.id),id=item.id;
+    nativeHidePending.add(id);
+    try{
+      let result=await clickNativeHide(id,cell,()=>rankPageKey===page&&imageFilterActive());
+      if(!result.requested&&rankPageKey===page&&imageFilterActive())result=await sendBg({type:'MKP_LOADER_NATIVE_HIDE',id,pageUrl:page})||{};
+      if(result.ok&&result.requested){
+        if(rankPageKey===page){
+          rankSeen.delete(id);rankFreshIds.delete(id);
+          rankLoadNote='Facebook hid the listing.';
+          renderRankedResults();if(state.open)updateView();
+        }
+        await sendBg({type:'MKP_NATIVE_HIDE_EVICT',id,pageUrl:page});
+      }else if(rankPageKey===page){
+        rankLoadNote=result.requested?'Facebook Hide was requested, but confirmation was not observed.':'Native Facebook Hide is unavailable for this cached result. Turn off tag mode and use the original listing if it is still loaded.';
+        renderRankedResults();if(state.open)updateView();
+      }
+    }finally{nativeHidePending.delete(id);}
   }
   function sortedRankResults() {
     const criteria=activeCriteria();
     return Array.from(rankSeen.values()).filter(it=>
-      !rankHiddenIds.has(it.id)&&(!hideShipping||!it.shipped)&&matchesCriteria(it.title+' '+it.location,criteria)
+      (!hideShipping||!isShipped(it))&&matchesCriteria(it.title+' '+it.location,criteria)
     ).sort((a,b)=>{
       const af=rankFreshIds.has(a.id),bf=rankFreshIds.has(b.id);
       if(af!==bf)return af?-1:1;
@@ -3292,7 +3405,7 @@ ${buildArchiveIdentityJs()}
   }
   function applyRankedConcealment(results,mounted) {
     const ids=new Set(results.map(it=>it.id)),desired=new Set();
-    if(mounted)for(const [id,cell] of rankNativeCells)if((ids.has(id)||rankHiddenIds.has(id))&&cell.isConnected){desired.add(cell);cell.dataset.bazaarRankId=id;}
+    if(mounted)for(const [id,cell] of rankNativeCells)if(ids.has(id)&&cell.isConnected){desired.add(cell);cell.dataset.bazaarRankId=id;}
     for(const node of document.querySelectorAll('.mkp-ext-ranked-native-hidden'))if(!desired.has(node))node.classList.remove('mkp-ext-ranked-native-hidden');
     for(const node of desired)if(!node.classList.contains('mkp-ext-ranked-native-hidden'))node.classList.add('mkp-ext-ranked-native-hidden');
     if(mounted){const hidden=new Set([...desired,...document.querySelectorAll('.mkp-ext-shipping-hidden')]);syncShippingRows(new Set(rankNativeCells.values()),hidden);}
@@ -3336,7 +3449,7 @@ ${buildArchiveIdentityJs()}
     link.append(body);
     const hide=el('button','mkp-ext-ranked-hide','×');
     hide.type='button';hide.setAttribute('aria-label','Hide listing');
-    hide.title='Hide with Facebook if available; otherwise hide in Bazaar only';
+    hide.title='Hide listing on Facebook';
     hide.onclick=event=>{event.preventDefault();event.stopPropagation();hideRankedItem(item);};
     card.append(link,hide);return card;
   }
@@ -3366,7 +3479,6 @@ ${buildArchiveIdentityJs()}
   }
   function renderRankedResults() {
     const active=imageFilterActive();
-    updateRestoreHiddenButton();
     if(typeof rankedFallbackBtn!=='undefined')rankedFallbackBtn.hidden=!active||!rankFallbackAvailable||rankLoading;
     resultsBar.hidden=!active;
     if(!active){
@@ -3581,6 +3693,7 @@ ${buildArchiveIdentityJs()}
   }
 
   function scrapeListings() {
+    observeDetailShipping();
     prepareRankPage();
     syncSearchArchive();
     queueNativeImageFilter();
@@ -3609,13 +3722,14 @@ ${buildArchiveIdentityJs()}
       const url=key?'https://www.facebook.com/marketplace/item/'+key+'/':'';
       if (!key || !url || seen.has(key)) continue;
       const root=listingCardRoot(a,key),cell=shippingLayoutCell(root,key);
+      if(nativeHiddenNotice(cell))continue;
       nativeCells.set(key,cell);
       if(cell.classList.contains('mkp-ext-ranked-native-hidden')&&cell.dataset.bazaarRankId!==key)cell.classList.remove('mkp-ext-ranked-native-hidden');
       const cached=cell.classList.contains('mkp-ext-ranked-native-hidden')&&rankSeen.get(key);
       const fields=cached||readListingFields(a,root);
       if(!cached&&!fields.known)continue;
       seen.add(key);
-      const shipped=shippingIds.has(key)||hasShippingLabel(cell);
+      const shipped=hasShippingLabel(cell)||hasShippingLabel(root)||hasShippingLabel(a);
       const {price,originalPrice,title,location:locationStr,age:ageText}=fields;
       const imgEl=a.querySelector('img')||root.querySelector('img');
       const image=(imgEl?originalListingImage(imgEl):'')||(cached&&cached.image)||'';
@@ -3647,7 +3761,7 @@ ${buildArchiveIdentityJs()}
       postedAt: it.ageMs !== null ? now - it.ageMs : undefined,
     }));
 
-    items=eligible.filter(it=>!hideShipping||!it.shipped);
+    items=eligible.filter(it=>!hideShipping||!isShipped(it));
     observeSavedMembership(nativeCells);
     rememberRankResults(eligible,nativeCells);
     renderRankedResults();pumpRankDistances();
@@ -3883,6 +3997,13 @@ ${buildArchiveIdentityJs()}
     const onVisibility=()=>{if(document.visibilityState!=='visible')sawHidden=true;else if(sawHidden)release();};
     const listener=msg=>{
       if(msg?.type==='MKP_LOADER_RELEASE_WORKER'){release();return Promise.resolve({ok:true});}
+      if(msg?.type==='MKP_LOADER_NATIVE_HIDE_WORKER'){
+        if(busy||!alive(msg.pageUrl))return Promise.resolve({ok:false,requested:false});
+        const id=String(msg.id||'');
+        const anchor=Array.from(document.querySelectorAll('a[href*="/marketplace/item/"]')).find(node=>marketplaceListingId(node)===id&&!node.closest('[role="dialog"],nav,[role="navigation"]'));
+        const cell=anchor?shippingLayoutCell(listingCardRoot(anchor,id),id):null;
+        busy=true;return clickNativeHide(id,cell,()=>alive(msg.pageUrl)).finally(()=>{busy=false;});
+      }
       if(msg?.type!=='MKP_LOADER_STEP_WORKER')return;
       if(document.visibilityState==='visible')return Promise.resolve({ok:false,reason:sawHidden?'helper_active':'helper_visibility_pending'});
       if(!alive(msg.pageUrl))return Promise.resolve({ok:false,reason:'search_changed'});
@@ -4010,10 +4131,7 @@ ${buildArchiveIdentityJs()}
   };
   archiveDetails.append(archiveSummaryLabel,archiveCheckLabel,archiveUsage,archiveList,archiveClear);
   archiveDetails.ontoggle=()=>{if(archiveDetails.open)refreshSearchCacheList(true);};
-  const restoreHiddenBtn=el('button','mkp-ext-icon-btn mkp-ext-restore-hidden','Restore Bazaar-hidden');
-  restoreHiddenBtn.type='button';restoreHiddenBtn.hidden=true;restoreHiddenBtn.title='Restore Bazaar-hidden cards only; does not undo Hide on Facebook';
-  restoreHiddenBtn.onclick=restoreRankHidden;
-  controls.append(searchRow, tagRow, favWrap, tagsWrap,filterToggleLabel,restoreHiddenBtn,archiveDetails);
+  controls.append(searchRow, tagRow, favWrap, tagsWrap,filterToggleLabel,archiveDetails);
 
   // List
   const listEl = el('div', 'mkp-ext-list');
@@ -4221,7 +4339,7 @@ ${buildArchiveIdentityJs()}
   if (extApi && extApi.storage && extApi.storage.onChanged) {
     extApi.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
-      if(Object.prototype.hasOwnProperty.call(changes,RANK_HIDDEN_KEY)){loadRankHiddenIndex(changes[RANK_HIDDEN_KEY].newValue);renderRankedResults();if(state.open)updateView();}
+      if(Object.prototype.hasOwnProperty.call(changes,SHIP_ONLY_KEY)){loadShipOnlyIndex(changes[SHIP_ONLY_KEY].newValue);scrapeListings();}
       if(Object.prototype.hasOwnProperty.call(changes,SAVED_INDEX_KEY)){loadSavedIndex(changes[SAVED_INDEX_KEY].newValue);refreshSavedOutlines();}
       if(Object.prototype.hasOwnProperty.call(changes,SEARCH_ARCHIVE_PREF)){
         const enabled=changes[SEARCH_ARCHIVE_PREF].newValue!==false;
@@ -4446,6 +4564,9 @@ ${buildArchiveIdentityJs()}
       };
       actions.append(fixBtn);
       card.append(actions);
+    } else if (currentListing.status === 'ship_only') {
+      left.append(el('div','mkp-ext-drive-time','Shipping only'),el('div','mkp-ext-drive-sub',currentListing.error));
+      top.append(left);card.append(top);manualOverrideOpen=false;
     } else if (currentListing.status === 'resolving') {
       left.append(el('div', 'mkp-ext-drive-time', 'Calculating…'));
       left.append(el('div', 'mkp-ext-drive-sub', 'Finding approximate pickup area from this listing…'));
@@ -4893,7 +5014,7 @@ ${buildArchiveIdentityJs()}
     setInterval(()=>{if(imageFilterActive()||suppressedImages.size)queueNativeImageFilter(true);pumpRankDistances();},10000);
     document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&rankPageKey)saveRankFeedNow();});
     window.addEventListener('pagehide',()=>{saveRankFeedNow();sendBg({type:'MKP_IMAGE_FILTER_STATE',enabled:false,pageUrl:location.href});});
-    window.addEventListener('pageshow',event=>{if(event.persisted){scrapeListings();queueNativeImageFilter(true);}});
+    window.addEventListener('pageshow',event=>{if(event.persisted){extApi.storage.local.get(SHIP_ONLY_KEY).then(data=>loadShipOnlyIndex(data[SHIP_ONLY_KEY])).catch(()=>{}).finally(()=>{scrapeListings();queueNativeImageFilter(true);});}});
   });
   }
 })();
@@ -4960,7 +5081,7 @@ function buildPopupHtml(): string {
     <p>Open and scroll Saved items to learn golden outlines in searches.</p>
     <a class="secondary" href="https://www.messenger.com/marketplace" target="_blank" rel="noopener">Open Messenger</a>
     <label class="toggle-row"><input id="hide-reels" type="checkbox" checked /> Hide top Reels tab</label>
-    <label class="toggle-row"><input id="hide-shipping" type="checkbox" checked /> Hide listings marked Ships to you</label>
+    <label class="toggle-row"><input id="hide-shipping" type="checkbox" checked /> Hide shipped and verified shipping-only listings</label>
     <section class="settings" aria-labelledby="hidden-loader-title">
       <h2 id="hidden-loader-title">Marketplace background loading</h2>
       <button id="enable-hidden-loader" class="secondary" type="button" disabled>Enable hidden background loading</button>
@@ -5476,8 +5597,8 @@ Saved and navigation:
 - Load More keeps the current Marketplace tab in place. After you enable hidden background loading in the Firefox toolbar menu, Bazaar opens/reuses one hidden helper tab on the same normal search, skips known listing IDs, and collects up to five new batches (a bounded catch-up may take longer). Firefox may briefly show the new blank tab before hiding it. Unsupported browsers use the opt-in Load here fallback. The helper avoids downloading Facebook CDN images while registered; photos for matching cards can load normally in your visible tab. Fresh cards show a bottom-right badge and stay at the top in discovery order until the next Load More, when older fresh cards return to distance order. Closing/disabling the search or opening the helper yourself releases it. If Facebook pauses background tabs, Bazaar reports the specific problem and offers the opt-in Load here (temporarily scrolls) action that restores your view after loading; background Load More itself never scrolls the visible page.
 - Open a Marketplace listing to calculate its distance. Bazaar displays cached mileage and travel time after the seller on Facebook Saved (not on rows marked Sold), for the same Home ZIP for 30 days. Green <25, yellow 25–<50, orange 50–<75, red 75+ miles. Only the mileage is color-highlighted; the separator, tilde and time are plain text. Open previously calculated listings once to populate time if older records contain mileage only. A ~ marks an estimated route. No additional Facebook requests are made.
 - Enable Filter Marketplace images in the popout (or click Image filter beneath Bazaar). Existing search and tags determine which photos load. Nonmatching listing images use a black placeholder with white text reading Does not meet current tag filter criteria. Click the filter label again to restore the images. Firefox briefly holds unknown Facebook CDN image requests to allow classification; unknown or already-started requests may still load.
-- Ranked cards include a top-right Hide button. Bazaar invokes a recognizable native Facebook Hide control when available, otherwise hides the ID locally in tag results; Restore Bazaar-hidden clears only Bazaar's local hiding, not Facebook actions.
-- Marketplace results labeled Ships to you are hidden by default. Restore them with the Hide listings marked Ships to you checkbox in the toolbar. The open listing detail is never hidden.
+- Ranked cards include a top-right Hide button. Bazaar invokes a recognizable native Facebook Hide control when available, including in the existing hidden loader when the native card is still present. Cached cards without an available native control cannot be manually hidden by Bazaar.
+- Marketplace results labeled Ships to you and IDs verified as shipping-only on an opened detail page are hidden by default. Verified IDs are remembered locally for up to 90 days. Restore them with the Hide shipped and verified shipping-only listings checkbox in the toolbar. The open listing detail is never hidden.
 - Bazaar hides the top Reels navigation item by default. Use the Hide top Reels tab checkbox in the Firefox toolbar to restore it. On the Facebook home page only, it hides recognizable Reels, People You May Know modules and clearly labeled posts marked Ad or Sponsored by default. Use the three independent Facebook home feed checkboxes to restore them. This is a local visual filter; it does not prevent Facebook from fetching posts or guarantee detection of all ads.
 
 Android Firefox 140+:

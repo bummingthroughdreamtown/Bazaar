@@ -30,6 +30,7 @@ const browser={
       assert.equal(options.frameId,0);messages.push({id,msg});
       if(msg.type==='MKP_LOADER_OWNER_CHECK')return {ok:true,pageUrl:original.url};
       if(msg.type==='MKP_LOADER_RELEASE_WORKER')return {ok:true};
+      if(msg.type==='MKP_LOADER_NATIVE_HIDE_WORKER'){assert(tabs.get(id).hidden&&!tabs.get(id).active);return {ok:true,requested:true};}
       assert.equal(msg.type,'MKP_LOADER_STEP_WORKER');assert.equal(tabs.get(id).active,false);assert.equal(tabs.get(id).hidden,true);assert(!tabs.get(id).discarded);
       if(closeOnStep){closeOnStep=false;tabs.delete(id);await onRemoved.fire(id);throw Error('Closed while waiting');}
       if(unavailable>0){unavailable--;throw Error('No receiver');}
@@ -79,6 +80,13 @@ assert((await bg.loaderRole({tab:{...tabs.get(worker)},url:tabs.get(worker).url,
 assert((await load()).ok);assert.equal(created.length,1);
 assert.equal(bg.gatePhotoRequest({...photo,documentUrl:tabs.get(worker).url}).cancel,true);
 tabs.get(worker).url=page;
+const nativeRequest={pageUrl:page,id:'8001'};
+assert((await bg.requestLoaderNativeHide(nativeRequest,sender())).ok);
+assert.equal(messages.at(-1).msg.type,'MKP_LOADER_NATIVE_HIDE_WORKER');
+assert.equal(messages.at(-1).msg.id,'8001');
+assert(!(await bg.requestLoaderNativeHide({...nativeRequest,id:'invalid'},sender())).ok);
+assert(!(await bg.requestLoaderNativeHide(nativeRequest,{tab:{id:999},url:page,frameId:0})).ok);
+assert.equal(created.length,1,'Native Hide never creates another helper');
 assert((await bg.requestLoaderStep({pageUrl:page},{tab:{...tabs.get(worker)},url:page,frameId:0})).reason==='worker');
 // Event-page suspension must not create duplicate background tabs.
 bg=newBG();assert((await load()).ok);assert.equal(created.length,1);
@@ -164,7 +172,7 @@ const doc={visibilityState:'visible',body:{},querySelectorAll:()=>rows,
 const workerContext=vm.createContext({URL,location:{href:page},document:doc,window:{__mkpOverlayLoaded:true},setTimeout,clearTimeout,
   sameLoaderPage:(a,b)=>a===b,marketplaceListingId:a=>a.id,listingCardRoot:a=>a,shippingLayoutCell:a=>a,
   readListingFields:()=>({known:true,title:'Ladder',price:80,location:'Nashville, TN',age:'2 days ago'}),
-  parseAgeMs:()=>2*86400000,originalListingImage:i=>i.src,imageUrls:()=>[],hasShippingLabel:()=>false,
+  parseAgeMs:()=>2*86400000,originalListingImage:i=>i.src,imageUrls:()=>[],hasShippingLabel:()=>false,clickNativeHide:async(id,cell,allowed)=>({ok:Boolean(cell&&cell.id===id&&allowed()),requested:Boolean(cell)}),
   rankScrollContainer:()=>scroller,YARD_SALE_RE:/garage sale/i,TWO_WEEKS_MS:14*86400000,
   MutationObserver:class{constructor(callback){this.callback=callback;observer=this;}observe(){}disconnect(){observer=null;}},
   extApi:{runtime:{onMessage:{addListener:fn=>{liveListener=fn;},removeListener:()=>{liveListener=null;}}}},
@@ -178,6 +186,9 @@ assert.deepEqual(scrolled,[],'Harvest already rendered cards without scrolling')
 const batch2=await workerStep();assert.deepEqual(Array.from(batch2.items,i=>i.id),['502']);
 assert(scrolled.length===1,'Scroll only the background helper, notice incoming DOM mutations');
 assert.equal(batch2.items[0].image,'https://scontent.example.fbcdn.net/502.jpg');
+assert((await liveListener({type:'MKP_LOADER_NATIVE_HIDE_WORKER',pageUrl:page,id:'502'})).ok);
+assert(!(await liveListener({type:'MKP_LOADER_NATIVE_HIDE_WORKER',pageUrl:page,id:'999'})).ok);
+assert.equal(scrolled.length,1,'Hide does not cause helper scrolling');
 doc.visibilityState='visible';visibilityListener();
 assert(released);assert.equal(liveListener,null);assert.equal(scrolled.length,1);
 console.log('Helper content fixture: initial rendered cards, native background scroll, mutation-based incremental capture, and user activation release passed.');

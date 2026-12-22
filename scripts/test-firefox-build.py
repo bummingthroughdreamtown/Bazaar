@@ -53,7 +53,7 @@ with zipfile.ZipFile(archive) as package:
     assert '.mkp-ext-ranked-fresh-label { position:absolute;bottom:8px;right:8px;' in css
     assert '.mkp-ext-ranked-hide { position:absolute;top:8px;right:8px;' in css
     assert '.mkp-ext-filter-image { background:#000000' in css
-    assert '.mkp-ext-saved-mileage' in css and 'MKP_RANK_HIDE' in content
+    assert '.mkp-ext-saved-mileage' in css and 'MKP_NATIVE_HIDE_EVICT' in content and 'MKP_SHIP_ONLY_UPDATE' in content and 'MKP_RANK_HIDE' not in content
     assert 'mkp-ext-ranked-results' in package.read('overlay.css').decode()
     assert 'mkp-ext-shipping-grid' in package.read('overlay.css').decode()
     with tempfile.TemporaryDirectory() as directory:
