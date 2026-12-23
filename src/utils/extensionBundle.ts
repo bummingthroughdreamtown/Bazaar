@@ -116,7 +116,7 @@ function buildManifestJson(): string {
     {
       manifest_version: 3,
       name: 'Bazaar for Firefox',
-      version: '1.4.10',
+      version: '1.5.0',
       description:
         'Firefox overlay for Facebook Marketplace with approximate drive times, pickup maps, favorite filters and local listing tools.',
       permissions: ['storage', 'activeTab', 'webRequest', 'webRequestBlocking'],
@@ -222,6 +222,12 @@ function sameLoaderPage(a,b) {
   if(!first||!second)return false;
   const x=new URL(first),y=new URL(second);
   return x.pathname===y.pathname&&x.search===y.search;
+}
+function visualSearchPage(raw) {
+  try{
+    const page=loaderPage(raw),url=new URL(page);
+    return /^\\/marketplace\\/(?:[^/]+\\/)?search\\/$/.test(url.pathname)&&String(url.searchParams.get('query')||'').trim()?page:'';
+  }catch(_){return '';}
 }
 function searchArchiveIdentity(page,criteria) {
   try {
@@ -467,14 +473,16 @@ async function writeRankCache(key,value) {
 function rankCityDistance(msg) {
   const city=normalizeRankCity(msg.city);
   const hlat=Number(msg.homeLat),hlng=Number(msg.homeLng);
-  if(!city||!Number.isFinite(hlat)||!Number.isFinite(hlng)||Math.abs(hlat)>90||Math.abs(hlng)>180)return Promise.resolve({ok:false,reason:'invalid_city'});
+  const plotOnly=msg.plotOnly===true;
+  if(!city||(!plotOnly&&(!Number.isFinite(hlat)||!Number.isFinite(hlng)||Math.abs(hlat)>90||Math.abs(hlng)>180)))return Promise.resolve({ok:false,reason:'invalid_city'});
   const cityKey=RANK_CITY_PREFIX+city.label.toLowerCase();
-  const routeKey=RANK_DISTANCE_PREFIX+hlat.toFixed(5)+','+hlng.toFixed(5)+':'+city.label.toLowerCase();
-  if(rankPending.has(routeKey))return rankPending.get(routeKey);
-  // A single queue controls automatic geocoding and routing in all tabs.
+  const routeKey=plotOnly?cityKey: RANK_DISTANCE_PREFIX+hlat.toFixed(5)+','+hlng.toFixed(5)+':'+city.label.toLowerCase();
+  const pendingKey=routeKey+(msg.withCoordinates?'|visual':'');
+  if(rankPending.has(pendingKey))return rankPending.get(pendingKey);
+  // Shared single queue limits provider calls. Only filtered map cities are requested.
   const task=rankQueue.then(async()=>{
-    const cached=await readRankCache(routeKey);
-    if(cached&&Number.isFinite(cached.miles)&&cached.miles>=0)return {ok:true,miles:cached.miles};
+    const cached=plotOnly?null:await readRankCache(routeKey);
+    if(cached&&Number.isFinite(cached.miles)&&cached.miles>=0&&(!msg.withCoordinates||(Number.isFinite(cached.lat)&&Number.isFinite(cached.lng)&&Number.isFinite(cached.minutes))))return {ok:true,...cached};
     let placeRecord=await readRankCache(cityKey);
     if(placeRecord&&placeRecord.unavailable&&Date.now()-placeRecord.at>=15*60000)placeRecord=null;
     if(!placeRecord){
@@ -491,19 +499,21 @@ function rankCityDistance(msg) {
       await writeRankCache(cityKey,placeRecord);
     }
     if(placeRecord.unavailable||!Number.isFinite(placeRecord.lat)||!Number.isFinite(placeRecord.lng))return {ok:false,reason:'unknown_city'};
+    const coordinates={lat:placeRecord.lat,lng:placeRecord.lng};
+    if(plotOnly)return {ok:true,...coordinates};
     const delay=Math.max(0,1500-(Date.now()-lastRankRouteAt));
     if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
     lastRankRouteAt=Date.now();
     const result=await calcDriveRoute(hlat,hlng,placeRecord.lat,placeRecord.lng);
-    if(!result||!result.ok||!result.route||!Number.isFinite(result.route.miles)||result.route.miles<0)return {ok:false,reason:'route_unavailable'};
-    // Even a real route is approximate: the destination is a city center.
-    const miles=result.route.miles;
-    await writeRankCache(routeKey,{miles});
-    return {ok:true,miles};
+    if(!result||!result.ok||!result.route||!Number.isFinite(result.route.miles)||result.route.miles<0)return msg.withCoordinates?{ok:true,...coordinates}:{ok:false,reason:'route_unavailable'};
+    // Routes are approximate even with OSRM, because the destination is the city center.
+    const record={...coordinates,miles:result.route.miles,minutes:result.route.minutes,approx:Boolean(result.route.approx)};
+    await writeRankCache(routeKey,record);
+    return {ok:true,...record};
   }).catch(()=>({ok:false,reason:'unavailable'}));
   rankQueue=task;
-  rankPending.set(routeKey,task);
-  task.finally(()=>rankPending.delete(routeKey));
+  rankPending.set(pendingKey,task);
+  task.finally(()=>rankPending.delete(pendingKey));
   return task;
 }
 
@@ -527,6 +537,31 @@ async function readRankMileageBatch(msg) {
       if(route&&Number.isFinite(route.miles)&&route.miles>=0&&Number.isFinite(route.at)&&now-route.at<RANK_CACHE_MS)
         records.push({city,miles:route.miles,at:route.at});
       else if(place&&place.unavailable&&Number.isFinite(place.at)&&now-place.at<15*60000)records.push({city,failed:true,at:place.at});
+    }
+    return {ok:true,records};
+  }catch(_){return {ok:false};}
+}
+
+async function readVisualCityCache(msg,sender) {
+  if(!archiveSender(sender))return {ok:false};
+  const cities=new Map();
+  for(const raw of (Array.isArray(msg.cities)?msg.cities:[]).slice(0,1500)){
+    const city=normalizeRankCity(raw);if(city)cities.set(city.label.toLowerCase(),city.label);
+  }
+  const hlat=Number(msg.homeLat),hlng=Number(msg.homeLng);
+  const home=msg.plotOnly!==true&&Number.isFinite(hlat)&&Number.isFinite(hlng)&&Math.abs(hlat)<=90&&Math.abs(hlng)<=180?hlat.toFixed(5)+','+hlng.toFixed(5):'';
+  const keys=[];
+  for(const key of cities.keys()){keys.push(RANK_CITY_PREFIX+key);if(home)keys.push(RANK_DISTANCE_PREFIX+home+':'+key);}
+  try{
+    const stored=await browser.storage.local.get(keys),records=[],now=Date.now();
+    const fresh=record=>record&&Number.isFinite(record.at)&&now-record.at<RANK_CACHE_MS;
+    for(const [key,city] of cities){
+      const place=stored[RANK_CITY_PREFIX+key],route=home?stored[RANK_DISTANCE_PREFIX+home+':'+key]:null;
+      if(fresh(route)&&Number.isFinite(route.lat)&&Number.isFinite(route.lng)&&Number.isFinite(route.minutes)&&Number.isFinite(route.miles)){
+        records.push({city,ok:true,lat:route.lat,lng:route.lng,minutes:route.minutes,miles:route.miles,approx:Boolean(route.approx),complete:true});
+      }else if(fresh(place)&&Number.isFinite(place.lat)&&Number.isFinite(place.lng)){
+        records.push({city,ok:true,lat:place.lat,lng:place.lng,complete:!home});
+      }else if(fresh(place)&&place.unavailable&&now-place.at<15*60000)records.push({city,ok:false,complete:true});
     }
     return {ok:true,records};
   }catch(_){return {ok:false};}
@@ -564,7 +599,7 @@ async function setRankFeeds(tab,feeds) {
   rankFeedMemory.set(tab,feeds);
   try{if(browser.storage.session)await browser.storage.session.set({[RANK_FEED_PREFIX+tab]:feeds});}catch(_){}
 }
-function cleanRankFeed(raw,page) {
+function cleanRankFeed(raw,page,maxBytes=850000) {
   if(!raw||!Array.isArray(raw.items))return null;
   const string=(value,max)=>String(value||'').slice(0,max);
   const finite=(value)=>Number.isFinite(value)?value:null;
@@ -578,7 +613,7 @@ function cleanRankFeed(raw,page) {
       postedAt:finite(item.postedAt),ageMs:finite(item.ageMs),shipped:Boolean(item.shipped),sequence:finite(item.sequence)||0,
       image:photoUrl(string(item.image,4096))};
     bytes+=JSON.stringify(record).length;
-    if(bytes>850000)break;
+    if(bytes>maxBytes)break;
     ids.add(id);items.push(record);
   }
   const homeKey=string(raw.homeKey,80),distances=[];
@@ -626,6 +661,7 @@ if(typeof browser!=='undefined'&&browser.tabs&&browser.tabs.onRemoved)browser.ta
 // Unlike the two-hour tab snapshot, these are compact reusable searches.
 // Only matching listing metadata and image URLs are stored (no image bytes).
 const SEARCH_ARCHIVE_KEY='bazaar_search_archive_v1';
+const VISUAL_ARCHIVE_KEY='bazaar_visual_search_archive_v1';
 const SEARCH_ARCHIVE_PREF='bazaar_search_archive_enabled_v1';
 const SEARCH_ARCHIVE_TTL=30*86400000;
 const SEARCH_ARCHIVE_MAX_BYTES=2*1024*1024;
@@ -680,36 +716,44 @@ function unpackArchiveRows(rows) {
 }
 async function searchArchiveAction(msg,sender) {
   if(!archiveSender(sender))return {ok:false};
+  const visual=msg.scope==='visual',storageKey=visual?VISUAL_ARCHIVE_KEY:SEARCH_ARCHIVE_KEY;
   // A shared queue prevents two tabs from overwriting each other's archives.
   const task=searchArchiveQueue.catch(()=>{}).then(async()=>{
-    const stored=await browser.storage.local.get([SEARCH_ARCHIVE_KEY,SEARCH_ARCHIVE_PREF]);
-    const previous=Array.isArray(stored[SEARCH_ARCHIVE_KEY])?stored[SEARCH_ARCHIVE_KEY]:[];
+    const stored=await browser.storage.local.get([storageKey,SEARCH_ARCHIVE_PREF]);
+    const previous=Array.isArray(stored[storageKey])?stored[storageKey]:[];
     let entries=previous.filter(entry=>entry&&typeof entry.key==='string'&&Date.now()-entry.savedAt<SEARCH_ARCHIVE_TTL);
     let changed=entries.length!==previous.length;
-    const write=async()=>{if(changed)await browser.storage.local.set({[SEARCH_ARCHIVE_KEY]:entries});};
+    const write=async()=>{if(changed)await browser.storage.local.set({[storageKey]:entries});};
     if(msg.type==='MKP_SEARCH_CACHE_LIST'){await write();return archiveSummary(entries);}
     if(msg.type==='MKP_SEARCH_CACHE_CLEAR'){
-      await browser.storage.local.set({[SEARCH_ARCHIVE_PREF]:false});
-      await browser.storage.local.remove(SEARCH_ARCHIVE_KEY);return archiveSummary([]);
+      if(!visual)await browser.storage.local.set({[SEARCH_ARCHIVE_PREF]:false});
+      await browser.storage.local.remove(storageKey);return archiveSummary([]);
     }
     if(msg.type==='MKP_SEARCH_CACHE_REMOVE'){
       entries=entries.filter(entry=>entry.key!==msg.key);changed=true;await write();return archiveSummary(entries);
     }
-    const identity=searchArchiveIdentity(msg.pageUrl,msg.criteria);
+    const identity=searchArchiveIdentity(msg.pageUrl,visual?{query:'',tags:[]}:msg.criteria);
+    if(visual&&!visualSearchPage(msg.pageUrl))return {ok:false};
     if(!identity)return {ok:false};
-    if(stored[SEARCH_ARCHIVE_PREF]===false)return {ok:true,paused:true,search:null};
+    if(!visual&&stored[SEARCH_ARCHIVE_PREF]===false)return {ok:true,paused:true,search:null};
     const existing=entries.find(entry=>entry.key===identity.key);
     if(msg.type==='MKP_SEARCH_CACHE_LOAD'){
       if(!existing){await write();return {ok:true,search:null};}
       const rows=await decodeArchiveRows(existing.payload);
       if(!rows.length&&existing.count){entries=entries.filter(entry=>entry.key!==existing.key);changed=true;await write();return {ok:true,search:null};}
       if(Date.now()-existing.lastUsed>60000){existing.lastUsed=Date.now();changed=true;await write();}
-      return {ok:true,search:{...identity,savedAt:existing.savedAt,items:unpackArchiveRows(rows)}};
+      return {ok:true,search:{...identity,savedAt:existing.savedAt,items:unpackArchiveRows(rows),...(visual?{filter:existing.filter||null}:{})}};
+    }
+    if(visual&&msg.type==='MKP_VISUAL_FILTER_SAVE'){
+      if(!existing)return {ok:false};
+      const filter=msg.filter||{};
+      existing.filter={query:String(filter.query||'').slice(0,300),tags:(Array.isArray(filter.tags)?filter.tags:[]).slice(0,40).map(tag=>String(tag).slice(0,120)),maxPrice:Number.isFinite(filter.maxPrice)&&filter.maxPrice>=0?filter.maxPrice:null};
+      changed=true;await write();return {ok:true};
     }
     if(msg.type!=='MKP_SEARCH_CACHE_SAVE')return {ok:false};
     const tokens=identity.query.toLowerCase().split(/\\s+/).filter(Boolean),tags=identity.tags.map(t=>t.toLowerCase());
     const matching=(Array.isArray(msg.items)?msg.items:[]).filter(item=>{const hay=(String(item?.title||'')+' '+String(item?.location||'')).toLowerCase();return tokens.every(token=>hay.includes(token))&&(!tags.length||tags.some(tag=>hay.includes(tag)));});
-    const clean=cleanRankFeed({items:matching,at:Date.now()},identity.page);
+    const clean=cleanRankFeed({items:matching,at:Date.now()},identity.page,visual?3000000:850000);
     if(!clean||!clean.items.length)return {ok:true,summary:archiveSummary(entries)};
     const prior=existing?await decodeArchiveRows(existing.payload):[];
     const byId=new Map();
@@ -720,7 +764,7 @@ async function searchArchiveAction(msg,sender) {
     // Do not extend retention merely by reopening unchanged archived results.
     if(existing&&JSON.stringify(prior)===JSON.stringify(rows)){await write();return {ok:true,summary:archiveSummary(entries)};}
     let payload=await encodeArchiveRows(rows);
-    const entry={...identity,savedAt:Date.now(),lastUsed:Date.now(),count:rows.length,bytes:0,payload};
+    const entry={...identity,savedAt:Date.now(),lastUsed:Date.now(),count:rows.length,bytes:0,payload,...(visual&&existing?.filter?{filter:existing.filter}:{})};
     entry.bytes=archiveBytes(payload);
     while(archiveBytes([entry])>SEARCH_ARCHIVE_MAX_BYTES&&rows.length>1){
       rows=rows.slice(Math.ceil(rows.length/5));payload=await encodeArchiveRows(rows);
@@ -734,6 +778,31 @@ async function searchArchiveAction(msg,sender) {
   searchArchiveQueue=task;
   return task;
 }
+
+const visualLaunchMemory=new Map(),VISUAL_LAUNCH_PREFIX='bazaar_visual_launch:';
+async function visualLaunchAction(msg,sender) {
+  if(!archiveSender(sender))return {ok:false};
+  const tab=sender.tab.id,key=VISUAL_LAUNCH_PREFIX+tab;
+  try{
+    const origin=new URL(sender.url||sender.tab.url).origin,page=visualSearchPage(msg.pageUrl);
+    if(msg.type==='MKP_VISUAL_LAUNCH'){
+      if(!page||new URL(page).origin!==origin)return {ok:false};
+      const record={page,target:[500,1000,1500].includes(Number(msg.target))?Number(msg.target):500,at:Date.now()};
+      visualLaunchMemory.set(tab,record);
+      try{await browser.storage.session?.set({[key]:record});}catch(_){}
+      return {ok:true};
+    }
+    const stored=visualLaunchMemory.get(tab)||(await browser.storage.session?.get(key))?.[key];
+    if(!stored||Date.now()-stored.at>120000||!page||!sameLoaderPage(stored.page,page))return {ok:true,launch:null};
+    visualLaunchMemory.delete(tab);
+    try{await browser.storage.session?.remove(key);}catch(_){}
+    return {ok:true,launch:stored};
+  }catch(_){return {ok:false};}
+}
+if(typeof browser!=='undefined'&&browser.tabs?.onRemoved)browser.tabs.onRemoved.addListener(tab=>{
+  visualLaunchMemory.delete(tab);
+  try{browser.storage.session?.remove(VISUAL_LAUNCH_PREFIX+tab).catch(()=>{});}catch(_){}
+});
 
 // A Saved marker is only an observed Facebook Marketplace listing ID.
 // This index is independent of mileage and compressed search metadata.
@@ -803,8 +872,9 @@ async function evictNativeHidden(msg,sender) {
   rankFeedWrites.set(tab,sessionTask);
   sessionTask.finally(()=>{if(rankFeedWrites.get(tab)===sessionTask)rankFeedWrites.delete(tab);}).catch(()=>{});
   const archiveTask=searchArchiveQueue.catch(()=>{}).then(async()=>{
-    const stored=await browser.storage.local.get(SEARCH_ARCHIVE_KEY);
-    const entries=Array.isArray(stored[SEARCH_ARCHIVE_KEY])?stored[SEARCH_ARCHIVE_KEY]:[];
+    const stored=await browser.storage.local.get([SEARCH_ARCHIVE_KEY,VISUAL_ARCHIVE_KEY]);
+    for(const storageKey of [SEARCH_ARCHIVE_KEY,VISUAL_ARCHIVE_KEY]){
+    const entries=Array.isArray(stored[storageKey])?stored[storageKey]:[];
     const next=[];let changed=false;
     for(const entry of entries){
       const rows=await decodeArchiveRows(entry.payload),kept=rows.filter(row=>String(row[0])!==id);
@@ -812,7 +882,8 @@ async function evictNativeHidden(msg,sender) {
       changed=true;
       if(kept.length){const payload=await encodeArchiveRows(kept);next.push({...entry,count:kept.length,payload,bytes:archiveBytes(payload)});}
     }
-    if(changed)await browser.storage.local.set({[SEARCH_ARCHIVE_KEY]:next});
+    if(changed)await browser.storage.local.set({[storageKey]:next});
+    }
   });
   searchArchiveQueue=archiveTask;
   try{await Promise.all([sessionTask,archiveTask]);return {ok:true};}catch(_){return {ok:false};}
@@ -1348,6 +1419,7 @@ runtimeApi.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
 
+  if(msg.type==='MKP_VISUAL_CITY_CACHE'){readVisualCityCache(msg,_sender).then(sendResponse);return true;}
   if (msg.type === 'MKP_RANK_CACHE_READ') {
     readRankMileageBatch(msg).then(sendResponse);return true;
   }
@@ -1355,10 +1427,11 @@ runtimeApi.onMessage.addListener((msg, _sender, sendResponse) => {
     rankFeedAction(msg,_sender).then(sendResponse);return true;
   }
 
-  if (['MKP_SEARCH_CACHE_LIST','MKP_SEARCH_CACHE_LOAD','MKP_SEARCH_CACHE_SAVE','MKP_SEARCH_CACHE_REMOVE','MKP_SEARCH_CACHE_CLEAR'].includes(msg.type)) {
+  if (['MKP_SEARCH_CACHE_LIST','MKP_SEARCH_CACHE_LOAD','MKP_SEARCH_CACHE_SAVE','MKP_SEARCH_CACHE_REMOVE','MKP_SEARCH_CACHE_CLEAR','MKP_VISUAL_FILTER_SAVE'].includes(msg.type)) {
     searchArchiveAction(msg,_sender).then(sendResponse);return true;
   }
 
+  if(msg.type==='MKP_VISUAL_LAUNCH'||msg.type==='MKP_VISUAL_RESUME'){visualLaunchAction(msg,_sender).then(sendResponse);return true;}
   if(msg.type==='MKP_SHIP_ONLY_UPDATE'){updateShipOnly(msg,_sender).then(sendResponse);return true;}
   if(msg.type==='MKP_NATIVE_HIDE_EVICT'){evictNativeHidden(msg,_sender).then(sendResponse);return true;}
   if(msg.type==='MKP_SAVED_INDEX_UPDATE'){updateSavedIndex(msg,_sender).then(sendResponse);return true;}
@@ -1878,6 +1951,41 @@ function buildOverlayCss(): string {
 .mkp-ext-map-results { display: flex; flex-direction: column; gap: 5px; }
 .mkp-ext-map-result { font-size: 12px; color: #0757c2; text-decoration: none; padding: 5px; border-bottom: 1px solid #e2e8f0; }
 .mkp-ext-map-error { position: absolute; bottom: 8px; left: 8px; right: 8px; background: white; padding: 6px; font-size: 11px; z-index: 3; }
+.mkp-ext-panel.mkp-ext-visual-mode:not(.mkp-ext-compact) { width:min(1080px,calc(100vw - 32px)); }
+.mkp-ext-visual-mode .mkp-ext-map-pane { padding:12px; gap:10px; }
+.mkp-ext-visual-mode .mkp-ext-viewport { height:clamp(235px,42vh,460px); flex:none; }
+.mkp-ext-visual-mode .mkp-ext-home-bar { flex-shrink:0; }
+.mkp-ext-visual-mode .mkp-ext-footer { flex-shrink:0; }
+.mkp-ext-visual-form { display:flex; flex-direction:column; gap:8px; flex-shrink:0; }
+.mkp-ext-visual-form .mkp-ext-row { flex-wrap:wrap; }
+.mkp-ext-visual-form input,.mkp-ext-visual-form select { min-width:100px; }
+.mkp-ext-visual-label { color:#334155; font-size:13px; font-weight:650; }
+.mkp-ext-visual-progress { width:100%; accent-color:#0866ff; height:12px; }
+.mkp-ext-visual-status { font-size:12px; color:#334155; overflow-wrap:anywhere; }
+.mkp-ext-visual-saved { font-size:12px; color:#334155; border:1px solid #e2e8f0; border-radius:9px; padding:6px 8px; }
+.mkp-ext-visual-saved summary { cursor:pointer; font-weight:650; }
+.mkp-ext-visual-saved-list { display:flex; flex-direction:column; gap:5px; padding-top:6px; max-height:210px; overflow:auto; }
+.mkp-ext-visual-saved-row { display:flex; align-items:center; gap:6px; }
+.mkp-ext-visual-saved-row button:first-child { flex:1; text-align:left; white-space:normal; }
+.mkp-ext-visual-map-shell { position:relative; flex-shrink:0; }
+.mkp-ext-visual-popup { position:absolute; z-index:5; left:10px; bottom:10px; width:min(290px,calc(100% - 20px)); max-height:calc(100% - 24px); overflow:auto; background:#fff; border:1px solid #cbd5e1; border-radius:10px; padding:8px; box-sizing:border-box; box-shadow:0 8px 25px #0f172a38; }
+.mkp-ext-visual-popup img { width:100%; height:clamp(90px,19vh,170px); object-fit:contain; background:#eef2f6; border-radius:6px; }
+.mkp-ext-visual-popup .mkp-ext-row { justify-content:space-between; }
+.mkp-ext-visual-gallery { display:flex; flex-direction:row; gap:8px; align-items:stretch; overflow-x:auto; overscroll-behavior-x:contain; scroll-snap-type:x proximity; padding:3px 2px 9px; }
+.mkp-ext-visual-card { flex:0 0 158px; width:158px; scroll-snap-align:start; display:flex; flex-direction:column; border:1px solid #e2e8f0; border-radius:9px; padding:6px; background:#fff; box-sizing:border-box; gap:4px; }
+.mkp-ext-visual-card button { padding:0; text-align:left; border:0; background:none; cursor:pointer; color:#0f172a; font:inherit; }
+.mkp-ext-visual-card img,.mkp-ext-visual-photo-empty { width:100%; height:105px; object-fit:cover; border-radius:6px; background:#eef2f6; }
+.mkp-ext-visual-photo-empty { display:grid; place-items:center; color:#64748b; font-size:11px; }
+.mkp-ext-visual-card-title { display:block; font-size:12px; font-weight:600; overflow-wrap:anywhere; }
+.mkp-ext-visual-price { font-size:15px; font-weight:750; }
+.mkp-ext-visual-meta { font-size:11px; color:#475569; overflow-wrap:anywhere; }
+.mkp-ext-visual-link { font-size:12px; color:#0757c2; font-weight:600; text-decoration:none; }
+.mkp-ext-visual-card .mkp-ext-visual-link { margin-top:auto; }
+.mkp-ext-visual-selected { outline:2px solid #0866ff; outline-offset:-2px; }
+.mkp-ext-visual-cluster { background:#0866ff; }
+.mkp-ext-visual-map-shell .mkp-ext-map-pin { min-width:30px; }
+@media (max-width:600px) { .mkp-ext-visual-card { flex-basis:142px; width:142px; } .mkp-ext-visual-popup { width:min(250px,calc(100% - 20px)); } }
+
 
 .mkp-ext-distance-green, .mkp-ext-saved-distance-green {
   --mkp-distance-ink:#166534; --mkp-distance-bg:#dcfce7; --mkp-distance-border:#86efac;
@@ -2825,7 +2933,7 @@ ${buildArchiveIdentityJs()}
   }
   function imageFilterActive() {
     const criteria=activeCriteria();
-    return state.filterMode===true && imageFilterPage() && Boolean(criteria.query||criteria.tags.length||nativeMarketplaceSearch());
+    return (typeof mapOpen==='undefined'||!mapOpen) && state.filterMode===true && imageFilterPage() && Boolean(criteria.query||criteria.tags.length||nativeMarketplaceSearch());
   }
   function gatePhotoUrl(raw) {
     try {
@@ -2999,7 +3107,7 @@ ${buildArchiveIdentityJs()}
   function renderFilterLabel() {
     const criteria=activeCriteria();
     const label=[criteria.query?('Filter: '+criteria.query):'',criteria.tags.length?('Tags: '+criteria.tags.join(', ')):''].filter(Boolean).join(' · ')|| (nativeMarketplaceSearch()?'Search: '+nativeMarketplaceSearch():'');
-    filterBar.hidden=!imageFilterPage();
+    filterBar.hidden=!imageFilterPage()||(typeof mapOpen!=='undefined'&&mapOpen);
     const text=state.filterMode?(label||'Choose tags'):'Image filter off';
     if(filterBar.textContent!==text)filterBar.textContent=text;
     filterBar.classList.toggle('mkp-ext-filter-enabled',state.filterMode===true);
@@ -3693,6 +3801,7 @@ ${buildArchiveIdentityJs()}
   }
 
   function scrapeListings() {
+    if(mapOpen&&visualRunning&&!sameLoaderPage(location.href,visualPage))pauseVisual('Search changed. Collection paused.');
     observeDetailShipping();
     prepareRankPage();
     syncSearchArchive();
@@ -3700,6 +3809,7 @@ ${buildArchiveIdentityJs()}
     const shippingIds=syncShippingFilter();
     hiddenShippingCount=shippingIds.size;
     if (!overlayPage()) {
+      if(mapOpen){mapOpen=false;resetVisualMap();panel.classList.remove('mkp-ext-visual-mode');mapPane.classList.add('mkp-ext-hidden');for(const node of [controls,driveSlot,listEl,copyBtn])node.classList.remove('mkp-ext-hidden');mapBtn.textContent='Visual Map Search';}
       fab.classList.add('mkp-ext-hidden');
       filterBar.hidden=true;
       panel.classList.add('mkp-ext-hidden');
@@ -3762,6 +3872,7 @@ ${buildArchiveIdentityJs()}
     }));
 
     items=eligible.filter(it=>!hideShipping||!isShipped(it));
+    if(mapOpen&&visualRunning&&sameLoaderPage(location.href,visualPage))mergeVisualItems(visualPool,eligible,VISUAL_LIMIT);
     observeSavedMembership(nativeCells);
     rememberRankResults(eligible,nativeCells);
     renderRankedResults();pumpRankDistances();
@@ -4140,45 +4251,57 @@ ${buildArchiveIdentityJs()}
   const footer = el('div', 'mkp-ext-footer');
   const copyBtn = el('button', 'mkp-ext-btn-primary', 'Copy JSON');
   copyBtn.type = 'button';
-  const msgLink = el('a', 'mkp-ext-btn-secondary', 'Messenger');
-  msgLink.href = 'https://www.messenger.com/marketplace';
-  msgLink.target = '_blank';
-  msgLink.rel = 'noopener noreferrer';
-  const mapBtn = el('button', 'mkp-ext-btn-secondary', 'Map');
+  const mapBtn = el('button', 'mkp-ext-btn-secondary', 'Visual Map Search');
   mapBtn.type = 'button';
   mapBtn.onclick = () => setMapOpen(!mapOpen);
   const savedLink=el('a','mkp-ext-btn-secondary','Saved');
   savedLink.href='https://www.facebook.com/saved/';savedLink.target='_blank';savedLink.rel='noopener noreferrer';savedLink.title='Open Saved items and scroll to learn their golden-outline markers';
-  footer.append(copyBtn, savedLink, msgLink, mapBtn);
+  footer.append(copyBtn, savedLink, mapBtn);
 
   const panelBody=el('div','mkp-ext-panel-body');
   panelBody.append(homeBar,driveSlot,controls,listEl);
   panel.append(header,panelBody,footer);
   document.body.append(fab, resultsBar, filterBar, panel);
 
-  // In-page map. Listing cards only expose a city or approximate pickup location.
-  // City lookups happen when the user chooses one; never geocode the feed in bulk.
-  let mapOpen = false;
-  let mapCenter = null;
-  let mapZoom = 9;
-  let mapStyle = 'street';
-  let cityQuery = '';
-  let cityPlace = null;
-  let mapSeq = 0;
-  let tileSeq = 0;
-  let lastMapSignature = '';
-  const tiles = new Map();
-
-  const mapPane = el('section', 'mkp-ext-map-pane mkp-ext-hidden');
-  const mapTools = el('div', 'mkp-ext-row');
-  const citySelect = el('select', 'mkp-ext-select mkp-ext-grow');
-  citySelect.setAttribute('aria-label', 'Listing area to show on map');
-  const plotCity = el('button', 'mkp-ext-icon-btn', 'Show area');
-  plotCity.type = 'button';
-  const fitBtn = el('button', 'mkp-ext-icon-btn', 'Fit pins');
-  fitBtn.type = 'button';
-  mapTools.append(citySelect, plotCity, fitBtn);
-  const nav = el('div', 'mkp-ext-row');
+  // Visual Map Search: collect a large, deduplicated native search first,
+  // then explicitly refine the cached metadata before any map-city lookups.
+  let mapOpen=false,mapCenter=null,mapZoom=9,mapStyle='street',tileSeq=0;
+  const tiles=new Map();
+  const VISUAL_LIMIT=1500,VISUAL_MAP_BATCH=40;
+  let visualPage='',visualPool=new Map(),visualEpoch=0,visualFilterEpoch=0,visualRunning=false,visualHydrating=false,visualFiltered=false;
+  let visualSavedAt=0,visualRelease=Promise.resolve(),visualFallback=false,visualCriteria=null,visualMatches=[],visualGroups=new Map(),visualRecords=new Map();
+  let visualPlotBusy=false,visualPlotCursor=0,visualCacheReady=false,visualGalleryCount=0,visualGalleryLabels=new Map(),visualSelected='',visualPopupItems=[],visualPopupIndex=0,visualHomeKey='',visualAutoFit=true;
+  const mapPane=el('section','mkp-ext-map-pane mkp-ext-hidden');
+  const visualForm=el('form','mkp-ext-visual-form'),visualSearchInput=el('input','mkp-ext-input mkp-ext-grow');
+  visualSearchInput.type='search';visualSearchInput.maxLength=300;visualSearchInput.placeholder='Marketplace search term (e.g. ladders)';visualSearchInput.setAttribute('aria-label','Marketplace search term');
+  const visualTarget=el('select','mkp-ext-select');visualTarget.setAttribute('aria-label','Number of listings to collect');
+  for(const n of [500,1000,1500]){const option=el('option','',n.toLocaleString()+(n===1500?' max listings':'+ listings'));option.value=String(n);visualTarget.append(option);}
+  visualTarget.value='500';
+  const visualStart=el('button','mkp-ext-btn-primary','Collect listings');visualStart.type='submit';
+  const visualPause=el('button','mkp-ext-icon-btn','Pause & save');visualPause.type='button';visualPause.hidden=true;
+  const visualLocal=el('button','mkp-ext-icon-btn','Load here (temporarily scrolls)');visualLocal.type='button';visualLocal.hidden=true;
+  const visualSearchRow=el('div','mkp-ext-row');visualSearchRow.append(visualSearchInput,visualTarget,visualStart,visualPause);
+  const visualProgress=el('progress','mkp-ext-visual-progress');visualProgress.max=500;visualProgress.value=0;visualProgress.setAttribute('aria-label','Listings collected');
+  const visualStatus=el('div','mkp-ext-visual-status','Choose a term and collect listings.');visualStatus.setAttribute('role','status');
+  visualForm.append(el('div','mkp-ext-visual-label','Collect Marketplace listings'),visualSearchRow,visualProgress,visualStatus,visualLocal);
+  const visualSaved=el('details','mkp-ext-visual-saved');visualSaved.append(el('summary','','Cached Visual Map Searches'));
+  const visualSavedList=el('div','mkp-ext-visual-saved-list');visualSaved.append(visualSavedList);
+  const visualFilterForm=el('form','mkp-ext-visual-form mkp-ext-hidden');
+  const visualTags=el('input','mkp-ext-input mkp-ext-grow');visualTags.type='text';visualTags.maxLength=1500;visualTags.placeholder='Tags, comma separated (match any)';visualTags.setAttribute('aria-label','Filter by tags');
+  const visualWords=el('input','mkp-ext-input mkp-ext-grow');visualWords.type='search';visualWords.maxLength=300;visualWords.placeholder='Additional words (match all)';visualWords.setAttribute('aria-label','Additional search words');
+  const visualPrice=el('input','mkp-ext-input');visualPrice.type='number';visualPrice.min='0';visualPrice.step='any';visualPrice.placeholder='Max price ($)';visualPrice.setAttribute('aria-label','Maximum price');
+  const visualPreset=el('select','mkp-ext-select');visualPreset.setAttribute('aria-label','Use saved tag preset');
+  const visualApply=el('button','mkp-ext-btn-primary','Apply filter & plot');visualApply.type='submit';
+  const visualTagRow=el('div','mkp-ext-row');visualTagRow.append(visualTags,visualPreset);
+  const visualRefineRow=el('div','mkp-ext-row');visualRefineRow.append(visualWords,visualPrice,visualApply);
+  const visualFilterStatus=el('div','mkp-ext-visual-status','');visualFilterStatus.setAttribute('role','status');
+  visualFilterForm.append(el('div','mkp-ext-visual-label','Narrow the cached listings'),visualTagRow,visualRefineRow,visualFilterStatus);
+  const mapTools=el('div','mkp-ext-row mkp-ext-hidden');
+  const fitBtn=el('button','mkp-ext-icon-btn','Fit pins');fitBtn.type='button';
+  const visualPlotMore=el('button','mkp-ext-icon-btn','Plot next areas');visualPlotMore.type='button';visualPlotMore.hidden=true;
+  const visualMapCount=el('span','mkp-ext-visual-status');
+  mapTools.append(fitBtn,visualMapCount,visualPlotMore);
+  const nav = el('div', 'mkp-ext-row mkp-ext-hidden');
   const styleSelect = el('select', 'mkp-ext-select mkp-ext-grow');
   styleSelect.setAttribute('aria-label', 'Map style');
   for (const [value, text] of [['street','Street'],['light','Light'],['satellite','Satellite']]) {
@@ -4194,16 +4317,20 @@ ${buildArchiveIdentityJs()}
     return button;
   }
   nav.append(styleSelect,
-    navButton('−', 'Zoom out', () => { mapZoom = Math.max(2, mapZoom - 1); drawMap(); }),
-    navButton('+', 'Zoom in', () => { mapZoom = Math.min(16, mapZoom + 1); drawMap(); }));
+    navButton('−', 'Zoom out', () => { visualAutoFit=false;mapZoom = Math.max(2, mapZoom - 1); drawMap(); }),
+    navButton('+', 'Zoom in', () => { visualAutoFit=false;mapZoom = Math.min(16, mapZoom + 1); drawMap(); }));
   const viewport = el('div', 'mkp-ext-viewport');
   viewport.tabIndex = 0;
   viewport.setAttribute('aria-label', 'Approximate listing map. Use arrow keys to pan.');
   const mapAttribution = el('div', 'mkp-ext-map-credit');
   const mapStatus = el('div', 'mkp-ext-map-status');
   mapStatus.setAttribute('role', 'status');
-  const mapResults = el('div', 'mkp-ext-map-results');
-  mapPane.append(mapTools, nav, viewport, mapAttribution, mapStatus, mapResults);
+  const mapResults=el('div','mkp-ext-visual-gallery mkp-ext-hidden');mapResults.setAttribute('aria-label','Scroll through matching listing photos');
+  const visualGalleryMore=el('button','mkp-ext-icon-btn mkp-ext-hidden','Show more photos');visualGalleryMore.type='button';
+  const visualMapShell=el('div','mkp-ext-visual-map-shell mkp-ext-hidden');
+  const visualPopup=el('div','mkp-ext-visual-popup mkp-ext-hidden');visualPopup.setAttribute('role','dialog');visualPopup.setAttribute('aria-label','Listings at selected map pin');
+  visualMapShell.append(viewport,visualPopup);
+  mapPane.append(visualForm,visualSaved,visualFilterForm,mapTools,nav,visualMapShell,mapAttribution,mapStatus,mapResults,visualGalleryMore);
   panelBody.append(mapPane);
 
   function project(lat, lng, zoom) {
@@ -4218,13 +4345,12 @@ ${buildArchiveIdentityJs()}
     return {lng: x / size * 360 - 180, lat: Math.atan(Math.sinh(Math.PI * (1 - 2 * y / size))) * 180 / Math.PI};
   }
   function mapPoints() {
-    const points = [];
-    if (state.home && isValidCoord(state.home.lat, state.home.lng)) points.push({...state.home, label: 'Home ZIP', home: true});
-    if (currentListing && isValidCoord(currentListing.lat, currentListing.lng)) {
-      points.push({lat:currentListing.lat, lng:currentListing.lng, label:currentListing.title, url:currentListing.url});
-    }
-    if (cityPlace && getFilteredItems().some((item) => item.location === cityQuery)) {
-      points.push({...cityPlace, label:cityQuery + ' (approx. city center)', city: true});
+    if(!visualFiltered)return [];
+    const points=[];
+    if(state.home&&homeDistanceKey(state.home))points.push({...state.home,label:'Home ZIP',home:true});
+    for(const [key,group] of visualGroups){
+      const rec=visualRecords.get(key);
+      if(rec&&isValidCoord(rec.lat,rec.lng))points.push({lat:rec.lat,lng:rec.lng,key,label:group.city+' · '+group.items.length+' listings (approx. city center)',count:group.items.length});
     }
     return points;
   }
@@ -4251,7 +4377,7 @@ ${buildArchiveIdentityJs()}
     return tiles.get(key);
   }
   function drawMap() {
-    if (!mapOpen || !state.open) return;
+    if (!mapOpen || !state.open || !visualFiltered) return;
     const seq = ++tileSeq;
     viewport.replaceChildren();
     mapAttribution.replaceChildren();
@@ -4266,7 +4392,7 @@ ${buildArchiveIdentityJs()}
       mapAttribution.append(document.createTextNode(' · '), carto);
     }
     if (!mapCenter) {
-      viewport.append(el('div','mkp-ext-empty','Set Home ZIP, open a listing, or choose an area to see pins.'));
+      viewport.append(el('div','mkp-ext-empty','No verified city locations to plot yet.'));
       return;
     }
     const size = 2 ** mapZoom;
@@ -4307,16 +4433,16 @@ ${buildArchiveIdentityJs()}
     for (const point of mapPoints()) {
       const p = project(point.lat,point.lng,mapZoom);
       const dx = ((p.x-center.x+size*128)%(size*256)+size*256)%(size*256)-size*128;
-      const pin = el(point.url ? 'a' : 'button','mkp-ext-map-pin' + (point.home ? ' mkp-ext-map-home' : ''),point.home ? 'Home' : point.city ? 'Area' : 'Pickup');
-      pin.style.left=(w/2+dx)+'px'; pin.style.top=(p.y-top)+'px';
-      pin.title=point.label; pin.setAttribute('aria-label',point.label);
-      if (point.url) { pin.href=point.url; pin.target='_blank'; pin.rel='noopener noreferrer'; }
-      else { pin.type='button'; pin.onclick=()=>{mapStatus.textContent=point.label;}; }
+      const pin=el('button','mkp-ext-map-pin'+(point.home?' mkp-ext-map-home':' mkp-ext-visual-cluster'),point.home?'Home':String(point.count));
+      pin.style.left=(w/2+dx)+'px';pin.style.top=(p.y-top)+'px';
+      pin.title=point.label;pin.setAttribute('aria-label',point.label);pin.type='button';
+      pin.onclick=()=>{if(point.home)mapStatus.textContent='Home ZIP';else showVisualPin(point.key);};
       viewport.append(pin);
     }
   }
   function panMap(dx,dy) {
     if (!mapCenter) return;
+    visualAutoFit=false;
     const p=project(mapCenter.lat,mapCenter.lng,mapZoom);
     mapCenter=unproject(p.x+dx,p.y+dy,mapZoom); drawMap();
   }
@@ -4339,7 +4465,7 @@ ${buildArchiveIdentityJs()}
   if (extApi && extApi.storage && extApi.storage.onChanged) {
     extApi.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
-      if(Object.prototype.hasOwnProperty.call(changes,SHIP_ONLY_KEY)){loadShipOnlyIndex(changes[SHIP_ONLY_KEY].newValue);scrapeListings();}
+      if(Object.prototype.hasOwnProperty.call(changes,SHIP_ONLY_KEY)){loadShipOnlyIndex(changes[SHIP_ONLY_KEY].newValue);scrapeListings();if(mapOpen)refreshVisualShipping();}
       if(Object.prototype.hasOwnProperty.call(changes,SAVED_INDEX_KEY)){loadSavedIndex(changes[SAVED_INDEX_KEY].newValue);refreshSavedOutlines();}
       if(Object.prototype.hasOwnProperty.call(changes,SEARCH_ARCHIVE_PREF)){
         const enabled=changes[SEARCH_ARCHIVE_PREF].newValue!==false;
@@ -4347,7 +4473,7 @@ ${buildArchiveIdentityJs()}
       }
       if (Object.prototype.hasOwnProperty.call(changes, SHIPPING_KEY)) {
         hideShipping=changes[SHIPPING_KEY].newValue!==false;
-        scrapeListings();
+        scrapeListings();if(mapOpen)refreshVisualShipping();
       }
       if (Object.prototype.hasOwnProperty.call(changes, 'bazaar_carto_api_key')) {
         tiles.clear();
@@ -4369,57 +4495,350 @@ ${buildArchiveIdentityJs()}
       if (changedDistances) renderSavedDistances();
     });
   }
-  fitBtn.onclick=fitMap;
+  fitBtn.onclick=()=>{visualAutoFit=true;fitMap();};
 
-  function updateMapCities() {
-    const filtered=getFilteredItems();
-    const groups=new Map();
-    for (const item of filtered) {
-      if (item.location) groups.set(item.location,(groups.get(item.location)||0)+1);
+  // Pure metadata helpers are also exercised by the offline fixtures.
+  function mergeVisualItems(pool,incoming,limit=1500) {
+    let added=0;
+    for(const item of Array.isArray(incoming)?incoming:[]){
+      const id=String(item?.id||'');
+      if(!/^\\d{1,30}$/.test(id)||!item.title)continue;
+      const old=pool.get(id);
+      if(!old&&pool.size>=limit)continue;
+      if(!old)added++;
+      pool.set(id,{...old,...item,id,url:'https://www.facebook.com/marketplace/item/'+id+'/',image:item.image||old?.image||'',sequence:old?.sequence??pool.size});
     }
-    const signature=JSON.stringify([Array.from(groups),state.home,currentListing?.id,currentListing?.lat,currentListing?.lng,cityQuery,cityPlace]);
-    if (signature===lastMapSignature) return;
-    lastMapSignature=signature;
-    const previous=citySelect.value;
-    citySelect.replaceChildren();
-    const blank=el('option','','Choose listing area'); blank.value=''; citySelect.append(blank);
-    for (const [location,count] of groups) {
-      const option=el('option','',location+' ('+count+')'); option.value=location; citySelect.append(option);
-    }
-    citySelect.value=groups.has(previous)?previous:'';
-    plotCity.disabled=!citySelect.value;
-    mapResults.replaceChildren();
-    if (cityPlace && groups.has(cityQuery)) {
-      for (const item of filtered.filter(i=>i.location===cityQuery)) {
-        const link=el('a','mkp-ext-map-result',(item.price===0?'Free':'$'+item.price)+' · '+item.title);
-        link.href=item.url;link.target='_blank';link.rel='noopener noreferrer';mapResults.append(link);
-      }
-    }
-    fitMap();
+    return added;
   }
-  citySelect.onchange=()=>{plotCity.disabled=!citySelect.value;};
-  plotCity.onclick=async()=>{
-    const query=citySelect.value;
-    if (!query) return;
-    const seq=++mapSeq;
-    plotCity.disabled=true;mapStatus.textContent='Looking up '+query+'…';
-    const response=await sendBg({type:'MKP_GEOCODE',query});
-    if (seq!==mapSeq) return;
-    plotCity.disabled=!citySelect.value;
-    if (!response || !response.ok || !response.place) {mapStatus.textContent='Could not locate that area.';return;}
-    cityQuery=query;cityPlace=response.place;
-    mapStatus.textContent='City-center estimate, not an exact seller location.';
-    lastMapSignature='';updateMapCities();
+  function visualEligible(pool) {return Array.from(pool.values()).filter(it=>!hideShipping||!isShipped(it));}
+  function refineVisualItems(pool,criteria) {
+    return visualEligible(pool).filter(it=>matchesCriteria(it.title+' '+it.location,criteria)&&
+      (criteria.maxPrice===null||(Number.isFinite(it.price)&&it.price<=criteria.maxPrice)));
+  }
+  function groupVisualCities(matches) {
+    const groups=new Map();
+    for(const item of matches){
+      const city=rankCity(item.location);
+      if(!city)continue;
+      const key=city.toLowerCase();
+      if(!groups.has(key))groups.set(key,{city,items:[]});
+      groups.get(key).items.push(item);
+    }
+    return groups;
+  }
+  async function collectVisualBatches({pool,target,step,valid,progress,maxSteps=220,maxMs=15*60000,limit=1500}) {
+    const started=Date.now();let attempts=0;
+    while(valid()&&visualEligible(pool).length<target&&pool.size<limit&&attempts<maxSteps&&Date.now()-started<maxMs){
+      attempts++;
+      const response=await step();
+      if(!valid())return {reason:'cancelled',attempts};
+      if(!response?.ok)return {reason:'issue',issue:response?.reason||'background_unreachable',attempts};
+      mergeVisualItems(pool,response.items,limit);
+      await progress(attempts,response);
+      if(visualEligible(pool).length>=target)break;
+      if(response.exhausted||!response.observed)return {reason:'exhausted',attempts};
+    }
+    return {reason:!valid()?'cancelled':visualEligible(pool).length>=target?'target':pool.size>=limit?'capacity':'limit',attempts};
+  }
+  function visualCall(type,extra={}) {return sendBg({type,scope:'visual',...extra});}
+  function visualTerm(page=visualPage) {try{return String(new URL(page).searchParams.get('query')||'');}catch(_){return '';}}
+  function visualCount() {return visualEligible(visualPool).length;}
+  function visualProgressText(message) {
+    const n=visualCount(),target=Number(visualTarget.value)||500;
+    visualProgress.max=target;visualProgress.value=Math.min(n,target);
+    visualStatus.textContent=n.toLocaleString()+' / '+target.toLocaleString()+' eligible listings'+(message?' · '+message:'');
+    visualFilterForm.classList.toggle('mkp-ext-hidden',visualRunning||visualHydrating||!n);
+    visualStart.disabled=visualRunning||visualHydrating;visualPause.hidden=!visualRunning;
+    visualLocal.hidden=!visualFallback||visualRunning||visualHydrating;
+    visualSearchInput.disabled=visualRunning;visualTarget.disabled=visualRunning;
+    visualStart.textContent=n?'Collect / resume':'Collect listings';
+  }
+  async function saveVisualCache(page=visualPage,pool=visualPool) {
+    if(!visualSearchPage(page)||!pool.size)return {ok:false};
+    const response=await visualCall('MKP_SEARCH_CACHE_SAVE',{pageUrl:page,criteria:{query:'',tags:[]},items:Array.from(pool.values())});
+    const entry=response?.summary?.entries?.find(entry=>visualSearchPage(entry.page)===visualSearchPage(page));
+    if(response?.ok&&page===visualPage)visualSavedAt=entry?.savedAt||Date.now();
+    return entry&&entry.count<pool.size?{...response,partial:true,savedCount:entry.count}:response;
+  }
+  async function refreshVisualCacheList() {
+    const reply=await visualCall('MKP_SEARCH_CACHE_LIST');if(!mapOpen)return;
+    visualSavedList.replaceChildren();
+    if(!reply?.ok){visualSavedList.append(el('div','','Could not read cached searches.'));return;}
+    if(!reply.entries.length){visualSavedList.append(el('div','','No cached Visual Map Searches yet.'));return;}
+    for(const entry of reply.entries){
+      if(!visualSearchPage(entry.page))continue;
+      const row=el('div','mkp-ext-visual-saved-row');
+      const open=el('button','mkp-ext-icon-btn',visualTerm(entry.page)+' · '+entry.count.toLocaleString()+' listings · '+new Date(entry.savedAt).toLocaleDateString());
+      open.type='button';open.disabled=visualRunning||visualHydrating;open.onclick=()=>openVisualCache(entry.page,true);
+      const remove=el('button','mkp-ext-icon-btn','Remove');remove.type='button';remove.disabled=visualRunning||visualHydrating;
+      remove.onclick=async()=>{
+        if(visualRunning||visualHydrating)return;
+        const reply=await visualCall('MKP_SEARCH_CACHE_REMOVE',{key:entry.key});
+        if(reply?.ok){if(visualPage===entry.page){visualSavedAt=0;visualPool.clear();resetVisualMap();visualProgressText('Cached search removed.');}refreshVisualCacheList();}
+      };
+      row.append(open,remove);visualSavedList.append(row);
+    }
+  }
+  visualSaved.ontoggle=()=>{if(visualSaved.open)refreshVisualCacheList();};
+  function resetVisualMap() {
+    visualFilterEpoch++;visualFiltered=false;visualPlotBusy=false;visualPlotCursor=0;visualCacheReady=false;
+    visualMatches=[];visualGroups=new Map();visualRecords=new Map();visualGalleryCount=0;visualGalleryLabels.clear();
+    visualPopupItems=[];visualSelected='';visualPopup.classList.add('mkp-ext-hidden');
+    for(const node of [mapTools,nav,visualMapShell,mapResults,visualGalleryMore])node.classList.add('mkp-ext-hidden');
+    mapResults.replaceChildren();viewport.replaceChildren();mapAttribution.replaceChildren();mapStatus.textContent='';
+    mapCenter=null;tileSeq++;
+  }
+  async function openVisualCache(page,announce=true,seed=[]) {
+    page=visualSearchPage(page);if(!page||visualRunning)return false;
+    const token=++visualEpoch;visualHydrating=true;visualPage=page;
+    visualSearchInput.value=visualTerm(page);visualTags.value=(state.tags||[]).join(', ');visualWords.value='';visualPrice.value='';visualPool=new Map();visualSavedAt=0;resetVisualMap();
+    visualProgressText('Checking local cache…');
+    const reply=await visualCall('MKP_SEARCH_CACHE_LOAD',{pageUrl:page,criteria:{query:'',tags:[]}});
+    if(!mapOpen||token!==visualEpoch)return false;
+    if(reply?.ok&&reply.search){
+      mergeVisualItems(visualPool,reply.search.items,VISUAL_LIMIT);visualSavedAt=reply.search.savedAt;
+      const filter=reply.search.filter;
+      if(filter){visualTags.value=(filter.tags||[]).join(', ');visualWords.value=filter.query||'';visualPrice.value=filter.maxPrice===null?'':String(filter.maxPrice);}
+    }
+    mergeVisualItems(visualPool,seed,VISUAL_LIMIT);
+    visualHydrating=false;visualFallback=false;visualProgressText(visualSavedAt?'Cached search (prices/photos may be stale) · '+new Date(visualSavedAt).toLocaleDateString()+(announce?' · apply tags below or collect more.':''):visualCount()?'Current page loaded · collect more or apply tags.':'Ready to collect.');
+    visualFallback=false;refreshVisualCacheList();return true;
+  }
+  function pauseVisual(message='Paused. Saving collected listings…') {
+    if(!visualRunning)return;
+    ++visualEpoch;visualRunning=false;visualFallback=false;visualRelease=sendBg({type:'MKP_LOADER_RELEASE'});
+    visualProgressText(message);
+    const page=visualPage,pool=visualPool;
+    saveVisualCache(page,pool).then(reply=>{if(mapOpen&&!visualRunning&&page===visualPage){visualProgressText(reply?.ok?'Paused · saved locally.':'Paused · cache could not be written.');refreshVisualCacheList();}});
+  }
+  async function launchVisualSearch(page,target) {
+    const reply=await sendBg({type:'MKP_VISUAL_LAUNCH',pageUrl:page,target});
+    if(!reply?.ok){visualProgressText('Could not prepare new search. Use Marketplace’s search bar and reopen Visual Map Search.');return;}
+    location.assign(page);
+  }
+  async function startVisualCollection(local=false) {
+    if(!mapOpen||visualRunning||visualHydrating)return;
+    const target=Number(visualTarget.value)||500,term=visualSearchInput.value.trim();
+    if(!term){visualStatus.textContent='Enter a Marketplace search term.';visualSearchInput.focus();return;}
+    // Search on Facebook's ordinary page; never call a private listing endpoint.
+    let page=visualPage&&visualTerm(visualPage).toLowerCase()===term.toLowerCase()?visualPage:visualSearchPage(location.href);
+    if(!page||visualTerm(page).toLowerCase()!==term.toLowerCase()){
+      const url=page?new URL(page):new URL('/marketplace/search/',location.origin);
+      url.searchParams.set('query',term);page=visualSearchPage(url.href);
+    }
+    if(!page){visualStatus.textContent='Invalid Marketplace search.';return;}
+    if(!sameLoaderPage(page,location.href)){await launchVisualSearch(page,target);return;}
+    if(page!==visualPage){if(!await openVisualCache(page,false))return;}
+    if(!mapOpen)return;
+    resetVisualMap();visualRunning=true;visualFallback=false;
+    const token=++visualEpoch,valid=()=>mapOpen&&visualRunning&&token===visualEpoch&&sameLoaderPage(location.href,page);
+    visualProgressText(local?'Collecting in this tab; original scroll will be restored…':'Collecting in a hidden Marketplace tab…');
+    await visualRelease.catch(()=>{});
+    if(!valid())return;
+    scrapeListings();
+    // Do not reopen or rescan a complete cached search when the target is met.
+    if(visualCount()>=target){
+      visualRunning=false;const saved=await saveVisualCache();visualProgressText(saved?.partial?'Target reached · '+saved.savedCount+' cached (storage limit). Apply tags below.':saved?.ok?'Target reached · saved locally. Apply tags below.':'Target reached · apply tags below; cache write failed.');refreshVisualCacheList();return;
+    }
+    let scroller=null,scrollTop=0;
+    if(local){
+      await sendBg({type:'MKP_LOADER_RELEASE'});
+      const anchor=Array.from(document.querySelectorAll('a[href*="/marketplace/item/"]')).filter(node=>!panel.contains(node)&&!rankedNode(node)&&!node.closest('[role="dialog"],nav')).at(-1);
+      scroller=rankScrollContainer(anchor);scrollTop=scroller.scrollTop;
+    }
+    const step=local?async()=>{
+      const before=visualPool.size;
+      const button=Array.from(scroller.querySelectorAll('button,[role="button"]')).find(node=>!panel.contains(node)&&!rankedNode(node)&&!node.closest('a[href*="/marketplace/item/"],[role="dialog"],nav')&&
+        ['load more','load more listings','see more listings','see more results'].includes(String(node.getAttribute('aria-label')||node.textContent||'').trim().toLowerCase())&&node.getClientRects().length&&!node.disabled);
+      if(button)button.click();
+      else{scroller.scrollTop=Math.max(0,scroller.scrollHeight-scroller.clientHeight-300);await new Promise(resolve=>setTimeout(resolve,150));if(valid())scroller.scrollTop=scroller.scrollHeight;}
+      for(let i=0;i<16&&valid();i++){await new Promise(resolve=>setTimeout(resolve,500));if(!valid())break;scrapeListings();if(visualPool.size>before)break;}
+      return {ok:true,items:[],observed:visualPool.size-before,exhausted:visualPool.size===before};
+    }:()=>sendBg({type:'MKP_LOAD_MORE_STEP',pageUrl:page});
+    let result;
+    try{
+      result=await collectVisualBatches({pool:visualPool,target,step,valid,progress:async(attempt,response)=>{
+        if(!valid())return;
+        visualProgressText(response.observed?'Collecting unique listings…':'Waiting for Marketplace…');
+        if(attempt%8===0){await saveVisualCache(page,visualPool);}
+      }});
+    }catch(_){result={reason:'issue',issue:'background_unreachable'};}
+    finally{if(local&&sameLoaderPage(location.href,page)&&scroller)scroller.scrollTop=scrollTop;}
+    if(!valid())return;
+    visualRunning=false;visualRelease=sendBg({type:'MKP_LOADER_RELEASE'});
+    visualFallback=!local&&result.reason==='issue';
+    const msg=result.reason==='target'?'Target reached.':result.reason==='exhausted'?'Marketplace stopped yielding new listings.':result.reason==='capacity'?'Local collection limit reached.':result.reason==='limit'?'Collection time limit reached. Resume if you need more.':loaderIssueText(result.issue);
+    const saved=await saveVisualCache(page,visualPool);
+    if(!mapOpen||token!==visualEpoch)return;
+    visualProgressText(msg+(saved?.partial?' · '+saved.savedCount+' cached (storage limit); apply tags below.':saved?.ok?' · Saved locally; apply tags below.':' · Cache not saved; you can still filter collected listings.'));
+    refreshVisualCacheList();
+  }
+  visualForm.onsubmit=event=>{event.preventDefault();startVisualCollection();};
+  visualPause.onclick=()=>pauseVisual();
+  visualLocal.onclick=()=>startVisualCollection(true);
+  visualTarget.onchange=()=>visualProgressText('Choose Collect / resume to load up to the target.');
+  function visualTravel(item) {
+    const key=rankCity(item.location).toLowerCase(),rec=visualRecords.get(key);
+    if(!key)return 'Location unavailable';
+    if(!rec)return 'Drive not calculated';
+    if(!rec.ok)return 'Location unavailable';
+    if(!Number.isFinite(rec.miles)||!Number.isFinite(rec.minutes))return 'Travel time unavailable';
+    return '~'+formatDriveDuration(rec.minutes)+' · '+Number(rec.miles.toFixed(1))+' mi';
+  }
+  function visualPhoto(item) {
+    const image=gatePhotoUrl(item.image);
+    if(!image)return el('div','mkp-ext-visual-photo-empty','Photo unavailable');
+    const img=el('img');img.loading='lazy';img.decoding='async';img.alt=item.title;img.referrerPolicy='no-referrer';img.src=image;
+    img.onerror=()=>{if(img.isConnected)img.replaceWith(el('div','mkp-ext-visual-photo-empty','Photo unavailable'));};
+    return img;
+  }
+  function visualPriceText(item){return item.price===0?'Free':'$'+Number(item.price).toLocaleString();}
+  function visualListingLink(item) {
+    const link=el('a','mkp-ext-visual-link','Open listing');link.href='https://www.facebook.com/marketplace/item/'+item.id+'/';link.target='_blank';link.rel='noopener noreferrer';return link;
+  }
+  function setVisualTravel(node,item) {
+    node.textContent=visualTravel(item);
+    for(const band of ['green','yellow','orange','red'])node.classList.remove('mkp-ext-distance-'+band);
+    const record=visualRecords.get(rankCity(item.location).toLowerCase());
+    if(record&&Number.isFinite(record.miles)&&record.miles>=0)node.classList.add('mkp-ext-distance-'+distanceBand(record.miles));
+  }
+  function updateVisualTravelLabels() {
+    for(const [id,node] of visualGalleryLabels){const item=visualPool.get(id);if(item)setVisualTravel(node,item);}
+    if(visualPopupItems.length){const item=visualPopupItems[visualPopupIndex];const label=visualPopup.querySelector('.mkp-ext-visual-popup-travel');if(item&&label)setVisualTravel(label,item);}
+  }
+  function renderVisualPopup() {
+    const item=visualPopupItems[visualPopupIndex];if(!item){visualPopup.classList.add('mkp-ext-hidden');return;}
+    visualPopup.classList.remove('mkp-ext-hidden');visualPopup.replaceChildren();
+    const head=el('div','mkp-ext-row'),city=el('strong','mkp-ext-visual-label',rankCity(item.location)||item.location||'Location unavailable');
+    const close=el('button','mkp-ext-icon-btn','×');close.type='button';close.setAttribute('aria-label','Close pin popup');close.onclick=()=>{visualPopup.classList.add('mkp-ext-hidden');};
+    head.append(city,close);
+    const title=el('div','mkp-ext-visual-card-title',item.title),price=el('div','mkp-ext-visual-price',visualPriceText(item));
+    const travel=el('div','mkp-ext-visual-meta mkp-ext-visual-popup-travel');setVisualTravel(travel,item);
+    const prev=el('button','mkp-ext-icon-btn','‹'),next=el('button','mkp-ext-icon-btn','›');prev.type=next.type='button';
+    prev.setAttribute('aria-label','Previous listing photo');next.setAttribute('aria-label','Next listing photo');
+    prev.disabled=visualPopupIndex===0;next.disabled=visualPopupIndex===visualPopupItems.length-1;
+    prev.onclick=()=>{if(visualPopupIndex>0){visualPopupIndex--;renderVisualPopup();}};
+    next.onclick=()=>{if(visualPopupIndex+1<visualPopupItems.length){visualPopupIndex++;renderVisualPopup();}};
+    const pager=el('div','mkp-ext-row');pager.append(prev,el('span','mkp-ext-visual-meta',(visualPopupIndex+1)+' / '+visualPopupItems.length),next);
+    visualPopup.append(head,visualPhoto(item),price,title,travel,pager,visualListingLink(item));
+  }
+  function showVisualPin(key,id='') {
+    const group=visualGroups.get(key);
+    visualPopupItems=group?.items||visualMatches.filter(item=>item.id===id);
+    visualPopupIndex=Math.max(0,visualPopupItems.findIndex(item=>item.id===id));visualSelected=key;
+    renderVisualPopup();
+  }
+  function appendVisualGallery() {
+    const end=Math.min(visualMatches.length,visualGalleryCount+60);
+    for(;visualGalleryCount<end;visualGalleryCount++){
+      const item=visualMatches[visualGalleryCount],card=el('article','mkp-ext-visual-card');
+      card.dataset.bazaarSavedId=item.id;applySavedOutline(card,item.id);
+      const button=el('button');button.type='button';button.setAttribute('aria-label','Show '+item.title+' on map');
+      button.append(visualPhoto(item),el('span','mkp-ext-visual-price',visualPriceText(item)),el('span','mkp-ext-visual-card-title',item.title));
+      button.onclick=()=>{
+        const key=rankCity(item.location).toLowerCase(),rec=visualRecords.get(key);
+        if(rec&&isValidCoord(rec.lat,rec.lng)){mapCenter={lat:rec.lat,lng:rec.lng};visualAutoFit=false;drawMap();}
+        showVisualPin(key,item.id);
+      };
+      const travel=el('div','mkp-ext-visual-meta');setVisualTravel(travel,item);visualGalleryLabels.set(item.id,travel);
+      card.append(button,el('div','mkp-ext-visual-meta',item.location||'Location unavailable'),travel,visualListingLink(item));mapResults.append(card);
+    }
+    visualGalleryMore.classList.toggle('mkp-ext-hidden',visualGalleryCount>=visualMatches.length);
+  }
+  visualGalleryMore.onclick=appendVisualGallery;
+  mapResults.onscroll=()=>{if(visualFiltered&&visualGalleryCount<visualMatches.length&&mapResults.scrollLeft+mapResults.clientWidth>=mapResults.scrollWidth-250)appendVisualGallery();};
+  function updateVisualMapStatus() {
+    const mapped=Array.from(visualGroups.keys()).filter(key=>{const rec=visualRecords.get(key);return rec&&isValidCoord(rec.lat,rec.lng);});
+    const located=mapped.reduce((count,key)=>count+visualGroups.get(key).items.length,0);
+    visualMapCount.textContent=located.toLocaleString()+' mapped · '+mapped.length+' city pins';
+    visualPlotMore.hidden=visualPlotBusy||visualPlotCursor>=visualGroups.size;
+    mapStatus.textContent=(visualPlotBusy?'Plotting verified cities… ':'')+visualMatches.length.toLocaleString()+' matches · '+(visualMatches.length-located)+' not mapped · pins mark approximate city centers, not pickup addresses.';
+  }
+  async function plotVisualCities() {
+    if(!mapOpen||!visualFiltered||visualPlotBusy)return;
+    const token=visualFilterEpoch,home=state.home,homeKey=homeDistanceKey(home),groups=Array.from(visualGroups.entries());
+    visualPlotBusy=true;updateVisualMapStatus();
+    if(!visualCacheReady){
+      const cached=await sendBg({type:'MKP_VISUAL_CITY_CACHE',cities:groups.map(([,group])=>group.city),plotOnly:!homeKey,homeLat:home?.lat,homeLng:home?.lng});
+      if(!mapOpen||!visualFiltered||token!==visualFilterEpoch||homeKey!==homeDistanceKey(state.home))return;
+      for(const record of cached?.records||[]){const key=rankCity(record.city).toLowerCase();if(visualGroups.has(key))visualRecords.set(key,record);}
+      visualCacheReady=true;updateVisualTravelLabels();updateVisualMapStatus();if(visualAutoFit)fitMap();else drawMap();
+    }
+    let attempts=0;
+    for(;visualPlotCursor<groups.length;visualPlotCursor++){
+      if(!mapOpen||!visualFiltered||token!==visualFilterEpoch||homeKey!==homeDistanceKey(state.home))return;
+      const [key,group]=groups[visualPlotCursor];
+      if(visualRecords.get(key)?.complete)continue;
+      if(attempts>=VISUAL_MAP_BATCH)break;
+      attempts++;
+      const reply=await sendBg({type:'MKP_RANK_CITY_DISTANCE',city:group.city,withCoordinates:true,plotOnly:!homeKey,homeLat:home?.lat,homeLng:home?.lng});
+      if(!mapOpen||!visualFiltered||token!==visualFilterEpoch||homeKey!==homeDistanceKey(state.home))return;
+      visualRecords.set(key,reply?.ok?reply:{ok:false});updateVisualTravelLabels();updateVisualMapStatus();
+      if(visualAutoFit)fitMap();else drawMap();
+    }
+    if(token===visualFilterEpoch){visualPlotBusy=false;updateVisualMapStatus();}
+  }
+  visualPlotMore.onclick=plotVisualCities;
+  function populateVisualPresets() {
+    visualPreset.replaceChildren();
+    const blank=el('option','','Saved tag presets');blank.value='';visualPreset.append(blank);
+    const current=el('option','','Use current Bazaar tags');current.value='current';visualPreset.append(current);
+    for(const favorite of state.favorites||[]){const option=el('option','',favorite.name);option.value=favorite.id;visualPreset.append(option);}
+  }
+  visualPreset.onchange=()=>{
+    const tags=visualPreset.value==='current'?state.tags:(state.favorites||[]).find(f=>f.id===visualPreset.value)?.tags;
+    if(tags)visualTags.value=tags.join(', ');
   };
-  function setMapOpen(open) {
-    mapOpen=open;
-    mapPane.classList.toggle('mkp-ext-hidden',!open);
-    listEl.classList.toggle('mkp-ext-hidden',open);
-    mapBtn.textContent=open?'List':'Map';
-    if (open) {
-      lastMapSignature='';updateMapCities();
-      requestAnimationFrame(fitMap);
-    } else { ++tileSeq; }
+  function renderVisualFiltered(criteria) {
+    resetVisualMap();visualCriteria=criteria;
+    visualMatches=refineVisualItems(visualPool,criteria);
+    visualGroups=groupVisualCities(visualMatches);
+    visualFilterStatus.textContent=visualMatches.length.toLocaleString()+' matches from '+visualCount().toLocaleString()+' eligible listings.'+(visualMatches.length?' Select a pin or browse photos below.':' Try different tags.');
+    if(!visualMatches.length)return;
+    visualFiltered=true;visualHomeKey=homeDistanceKey(state.home);visualAutoFit=true;
+    for(const node of [mapTools,nav,visualMapShell,mapResults])node.classList.remove('mkp-ext-hidden');
+    appendVisualGallery();updateVisualMapStatus();requestAnimationFrame(fitMap);plotVisualCities();
+  }
+  visualFilterForm.onsubmit=event=>{
+    event.preventDefault();if(visualRunning||visualHydrating)return;
+    const criteria={query:visualWords.value.trim(),tags:visualTags.value.split(',').map(t=>t.trim()).filter(Boolean).slice(0,40),maxPrice:visualPrice.value===''?null:Number(visualPrice.value)};
+    if(!criteria.query&&!criteria.tags.length&&criteria.maxPrice===null){visualFilterStatus.textContent='Add at least one tag, word or price limit before plotting.';return;}
+    visualCall('MKP_VISUAL_FILTER_SAVE',{pageUrl:visualPage,filter:criteria});
+    renderVisualFiltered(criteria);
+  };
+  function refreshVisualShipping() {
+    visualProgressText('Shipping filter updated.');
+    if(visualFiltered&&visualCriteria){resetVisualMap();visualFilterStatus.textContent='Shipping filter changed. Apply your filter again to refresh map results.';}
+  }
+  async function setMapOpen(open,launchTarget=null) {
+    if(open===mapOpen)return;
+    if(open){
+      const current=visualSearchPage(location.href),seed=current&&sameLoaderPage(rankPageKey,current)?Array.from(rankSeen.values()):[];
+      mapOpen=true;state.open=true;
+      // Suspend the ordinary tag mode while collecting unfiltered metadata.
+      const hadRank=Boolean(rankPageKey);prepareRankPage();
+      if(hadRank)visualRelease=sendBg({type:'MKP_LOADER_RELEASE'});
+      queueNativeImageFilter(true);renderRankedResults();
+      panel.classList.add('mkp-ext-visual-mode');
+      for(const node of [controls,driveSlot,listEl,copyBtn])node.classList.add('mkp-ext-hidden');
+      mapPane.classList.remove('mkp-ext-hidden');mapBtn.textContent='Back to list';
+      visualTags.value=(state.tags||[]).join(', ');populateVisualPresets();
+      if(launchTarget)visualTarget.value=String(launchTarget);
+      if(current){await openVisualCache(current,false,seed);}
+      else{visualSaved.open=true;visualSearchInput.value=visualPool.size?visualTerm(visualPage):'';visualProgressText(visualPool.size?'Cached search ready; choose tags or select another cached search.':'Enter a search term or reopen a cached search.');refreshVisualCacheList();}
+      if(launchTarget&&mapOpen)startVisualCollection();
+    }else{
+      pauseVisual();++visualEpoch;visualHydrating=false;resetVisualMap();
+      mapOpen=false;panel.classList.remove('mkp-ext-visual-mode');
+      mapPane.classList.add('mkp-ext-hidden');for(const node of [controls,driveSlot,listEl,copyBtn])node.classList.remove('mkp-ext-hidden');
+      mapBtn.textContent='Visual Map Search';queueNativeImageFilter(true);scrapeListings();
+    }
+    updateView();
+  }
+  async function resumeVisualLaunch() {
+    const page=visualSearchPage(location.href);if(!page)return;
+    const response=await sendBg({type:'MKP_VISUAL_RESUME',pageUrl:page});
+    if(response?.launch&&sameLoaderPage(location.href,response.launch.page))setMapOpen(true,response.launch.target);
   }
 
 
@@ -4786,7 +5205,12 @@ ${buildArchiveIdentityJs()}
     if (!overlayPage()) return;
     const wasHidden = panel.classList.contains('mkp-ext-hidden');
     panel.classList.toggle('mkp-ext-hidden', !state.open);
-    if (mapOpen && state.open && wasHidden) requestAnimationFrame(fitMap);
+    if (mapOpen && state.open) {
+      renderHomeBar(false);
+      if(visualFiltered&&visualHomeKey!==homeDistanceKey(state.home)){visualFilterStatus.textContent='Home ZIP changed. Apply your filter again to update travel times.';resetVisualMap();}
+      if(visualFiltered&&wasHidden)requestAnimationFrame(fitMap);
+      return;
+    }
     if (document.activeElement !== searchInput) {
       searchInput.value = state.query;
     }
@@ -4794,7 +5218,7 @@ ${buildArchiveIdentityJs()}
     if(distanceOption)distanceOption.hidden=!imageFilterActive();
     sortSelect.value = imageFilterActive()?'distance':state.sort;
     sortSelect.disabled=imageFilterActive();
-    if (mapOpen && state.open) { updateMapCities(); if (!viewport.childNodes.length) drawMap(); }
+
 
     renderHomeBar(false);
     renderDriveCard(false);
@@ -4868,6 +5292,7 @@ ${buildArchiveIdentityJs()}
   }
 
   fab.onclick = () => {
+    if(state.open&&mapOpen)setMapOpen(false);
     state.open = !state.open;
     saveState();
     if (state.open) {
@@ -4877,6 +5302,7 @@ ${buildArchiveIdentityJs()}
     updateView();
   };
   closeBtn.onclick = () => {
+    if(mapOpen)setMapOpen(false);
     state.open = false;
     saveState();
     updateView();
@@ -4933,9 +5359,10 @@ ${buildArchiveIdentityJs()}
 
   if (extApi && extApi.runtime && extApi.runtime.onMessage) {
     extApi.runtime.onMessage.addListener((msg) => {
-      if(msg?.type==='MKP_LOADER_OWNER_CHECK')return Promise.resolve({ok:imageFilterActive(),pageUrl:location.href});
+      if(msg?.type==='MKP_LOADER_OWNER_CHECK')return Promise.resolve({ok:imageFilterActive()||(mapOpen&&visualRunning&&sameLoaderPage(location.href,visualPage)),pageUrl:location.href});
       if(msg?.type==='MKP_LOADER_STEP_WORKER')return Promise.resolve({ok:false,reason:'wrong_role'});
       if (msg && overlayPage() && ['MKP_TOGGLE_OVERLAY', 'MKP_SHOW_OVERLAY', 'MKP_SHOW_MAP'].includes(msg.type)) {
+        if(msg.type==='MKP_TOGGLE_OVERLAY'&&state.open&&mapOpen)setMapOpen(false);
         state.open = msg.type === 'MKP_TOGGLE_OVERLAY' ? !state.open : true;
         if (msg.type === 'MKP_SHOW_MAP') setMapOpen(true);
         saveState();
@@ -5003,6 +5430,7 @@ ${buildArchiveIdentityJs()}
     alignToolbar();
     removeInlineDriveBadges();
     verifyLegacyHome();
+    resumeVisualLaunch();
     observer.observe(document.body, {childList: true, characterData: true, subtree: true, attributes:true, attributeFilter:['aria-label','aria-pressed','href','hidden','title','role']});
     // A fast source-only observer handles React assigning src/srcset after a
     // card appears; the general scan is intentionally throttled.
@@ -5013,7 +5441,7 @@ ${buildArchiveIdentityJs()}
     photoObserver.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['src','srcset','alt','href']});
     setInterval(()=>{if(imageFilterActive()||suppressedImages.size)queueNativeImageFilter(true);pumpRankDistances();},10000);
     document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&rankPageKey)saveRankFeedNow();});
-    window.addEventListener('pagehide',()=>{saveRankFeedNow();sendBg({type:'MKP_IMAGE_FILTER_STATE',enabled:false,pageUrl:location.href});});
+    window.addEventListener('pagehide',()=>{if(mapOpen&&visualRunning)pauseVisual('Collection paused on navigation.');saveRankFeedNow();sendBg({type:'MKP_IMAGE_FILTER_STATE',enabled:false,pageUrl:location.href});});
     window.addEventListener('pageshow',event=>{if(event.persisted){extApi.storage.local.get(SHIP_ONLY_KEY).then(data=>loadShipOnlyIndex(data[SHIP_ONLY_KEY])).catch(()=>{}).finally(()=>{scrapeListings();queueNativeImageFilter(true);});}});
   });
   }
@@ -5073,13 +5501,12 @@ function buildPopupHtml(): string {
     <h1>Bazaar</h1>
     <p>Drive estimates, pickup maps and listing filters on Marketplace.</p>
     <button id="show" class="primary" type="button">Open Bazaar overlay</button>
-    <button id="map" class="secondary" type="button">Open listing map</button>
+    <button id="map" class="secondary" type="button">Visual Map Search</button>
     <button id="toggle" class="secondary" type="button">Show / hide overlay</button>
     <p role="status" id="status"></p>
     <a class="secondary" href="https://www.facebook.com/marketplace/" target="_blank" rel="noopener">Open Marketplace</a>
     <a class="secondary" href="https://www.facebook.com/saved/" target="_blank" rel="noopener">Open Saved items</a>
     <p>Open and scroll Saved items to learn golden outlines in searches.</p>
-    <a class="secondary" href="https://www.messenger.com/marketplace" target="_blank" rel="noopener">Open Messenger</a>
     <label class="toggle-row"><input id="hide-reels" type="checkbox" checked /> Hide top Reels tab</label>
     <label class="toggle-row"><input id="hide-shipping" type="checkbox" checked /> Hide shipped and verified shipping-only listings</label>
     <section class="settings" aria-labelledby="hidden-loader-title">
@@ -5591,7 +6018,7 @@ Install for testing:
 3. Refresh an existing Marketplace tab. Click Bazaar in the Facebook top bar next to the nine-square Menu, or use its Firefox toolbar menu.
 4. In the Bazaar Firefox toolbar menu, paste your existing CARTO API key in CARTO map settings and click Save key. Street and light maps use CARTO directly; satellite maps use Esri. No OpenStreetMap tile-server fallback.
 5. Set your Home ZIP. On listing details, Bazaar expands left to display the drive estimate in the top bar. The popout uses the same distance colors as Saved. No meetup preference is required; the inline meetup badge has been removed.
-6. Use the Map button to show the current listing's approximate location, Home ZIP and a selected listing area. City-center pins represent groups of listings, not seller addresses.
+6. Open Visual Map Search, collect 500, 1,000 or 1,500 unique eligible listings for a normal Marketplace search, then apply tags/words or a price limit. Cached searches are local, reusable for 30 days, and store metadata only; listings may change and old thumbnail URLs may expire. Map pins are approximate city centers, with photos, prices and estimated travel times for matching results only.
 
 Saved and navigation:
 - Load More keeps the current Marketplace tab in place. After you enable hidden background loading in the Firefox toolbar menu, Bazaar opens/reuses one hidden helper tab on the same normal search, skips known listing IDs, and collects up to five new batches (a bounded catch-up may take longer). Firefox may briefly show the new blank tab before hiding it. Unsupported browsers use the opt-in Load here fallback. The helper avoids downloading Facebook CDN images while registered; photos for matching cards can load normally in your visible tab. Fresh cards show a bottom-right badge and stay grouped at the top in closest-to-farthest order until the next Load More, when older fresh cards merge into the rest. Estimates reorder cards within their group as distances become available; unknown distances appear last in each group. Closing/disabling the search or opening the helper yourself releases it. If Facebook pauses background tabs, Bazaar reports the specific problem and offers the opt-in Load here (temporarily scrolls) action that restores your view after loading; background Load More itself never scrolls the visible page.

@@ -35,6 +35,8 @@ with zipfile.ZipFile(archive) as package:
     content = package.read('content.js').decode()
     assert 'APP_URL' not in content and 'mkp_import' not in content
     assert 'MKP_SHOW_MAP' in content and 'findFacebookMenu' in content
+    assert 'Visual Map Search' in content and 'Visual Map Search' in package.read('popup.html').decode()
+    assert 'www.messenger.com/marketplace' not in content and 'www.messenger.com/marketplace' not in package.read('popup.html').decode()
     assert 'home-feed.js' in expected and 'home-feed.css' in expected
     assert '.bazaar-home-feed-hidden { display:none !important; }' in package.read('home-feed.css').decode()
     for toggle in ('hide-home-reels', 'hide-home-people', 'hide-home-ads'):
@@ -67,5 +69,6 @@ with zipfile.ZipFile(archive) as package:
         subprocess.run(['node', 'scripts/test-home-feed.mjs', directory], check=True)
         subprocess.run(['node', 'scripts/test-search-cache.mjs', directory], check=True)
         subprocess.run(['node', 'scripts/test-loader.mjs', directory], check=True)
+        subprocess.run(['node', 'scripts/test-visual-map.mjs', directory], check=True)
 subprocess.run([sys.executable, 'scripts/test-firefox-update.py', str(archive)], check=True)
 print('ZIP integrity, manifest references, standalone map wiring, CARTO configuration and JS syntax OK.')
