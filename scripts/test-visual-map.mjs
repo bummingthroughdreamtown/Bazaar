@@ -22,10 +22,25 @@ assert.equal((await pure.collectVisualBatches({pool,target:500,valid:()=>true,st
 assert.equal(pool.size,cacheCount);
 let valid=true;
 assert.equal((await pure.collectVisualBatches({pool:new Map(),target:500,valid:()=>valid,step:async()=>{valid=false;return {ok:true,items:[make(1)],observed:1};},progress:()=>{}})).reason,'cancelled');
-assert.equal((await pure.collectVisualBatches({pool:new Map(),target:500,valid:()=>true,step:async()=>({ok:true,items:[make(1)],observed:1,exhausted:true}),progress:()=>{}})).reason,'exhausted');
+// Reproduce the reported two-card startup followed by delayed native hydration.
+const recoveringPool=new Map();let startup=0;const retrySignals=[];
+const recovered=await pure.collectVisualBatches({pool:recoveringPool,target:500,valid:()=>true,step:async()=>{
+  ++startup;
+  if(startup===1)return {ok:true,items:[make(1),make(2)],observed:2};
+  if(startup<=3)return {ok:true,items:[],observed:0,exhausted:true};
+  const offset=100+(startup-4)*50;
+  return {ok:true,items:Array.from({length:50},(_,i)=>make(offset+i)),observed:50};
+},progress:(_attempt,_response,stalls)=>retrySignals.push(stalls)});
+assert.equal(recovered.reason,'target','Two empty batches after a two-card initialization must not end collection');
+assert.equal(recoveringPool.size>=500,true);assert.deepEqual(retrySignals.slice(0,4),[0,1,2,0]);
+const stalled=await pure.collectVisualBatches({pool:new Map(),target:500,valid:()=>true,step:async()=>({ok:true,items:[],observed:0,exhausted:true}),progress:()=>{}});
+assert.equal(stalled.reason,'stalled');assert.equal(stalled.attempts,3);
+const catchupPool=new Map([[make(1).id,make(1)]]);let catchup=0;
+const catchupResult=await pure.collectVisualBatches({pool:catchupPool,target:2,valid:()=>true,step:async()=>++catchup<=4?{ok:true,items:[make(1)],observed:1}:{ok:true,items:[make(2)],observed:1},progress:()=>{}});
+assert.equal(catchupResult.reason,'target');assert.equal(catchup,5,'Previously cached cards are native-feed progress');
 assert.equal((await pure.collectVisualBatches({pool:new Map(),target:500,valid:()=>true,step:async()=>({ok:false,reason:'helper_paused'}),progress:()=>{}})).issue,'helper_paused');
 assert.equal((await pure.collectVisualBatches({pool:new Map(),target:500,maxSteps:2,valid:()=>true,step:async()=>({ok:true,items:[make(1)],observed:1}),progress:()=>{}})).reason,'limit');
-console.log('Visual collection fixture: 500+ unique eligible listings, duplicate/shipping exclusion, tag+word+price filters, groups, no repeat loading, cancellation, exhaustion and safety cap.');
+console.log('Visual collection fixture: 500+ unique eligible listings, duplicate/shipping exclusion, tag+word+price filters, groups, no repeat loading, cancellation, stalled startup recovery, cache catch-up and safety cap.');
 
 // Persistent visual archive is separate from normal matching search archives, and
 // never depends on the active normal-tag cache preference. No network access.
@@ -98,10 +113,11 @@ const view=vm.createContext({URL,Date,Map,Set,location:{href:page,origin:'https:
   sendBg:async msg=>{messages.push(msg);if(msg.type==='MKP_SEARCH_CACHE_LOAD')return {ok:true,search:{savedAt:Date.now(),items:fakeRecords}};if(msg.type==='MKP_SEARCH_CACHE_LIST')return {ok:true,entries:[]};if(msg.type==='MKP_VISUAL_CITY_CACHE')return {ok:true,records:[]};if(msg.type==='MKP_RANK_CITY_DISTANCE')return {ok:true,lat:36.1,lng:-86.8,miles:42,minutes:50};return {ok:true};}});
 const uiStart=content.indexOf('  // Visual Map Search: collect a large'),uiEnd=content.indexOf('  async function verifyLegacyHome()',uiStart);
 assert(uiStart>=0&&uiEnd>uiStart);
-vm.runInContext(content.slice(uiStart,uiEnd)+'\nthis.ui={setMapOpen,visualFilterForm,visualTargets:visualTarget,visualTags,visualWords,visualPrice,visualApply,visualPopup,mapResults,mapTools,mapPoints,visualMapShell,visualFilterStatus,visualStatus,showVisualPin,visualRecords:()=>visualRecords,visualMatches:()=>visualMatches};',view);
+vm.runInContext(content.slice(uiStart,uiEnd)+'\nthis.ui={setMapOpen,visualFilterForm,visualLocal,visualTargets:visualTarget,visualTags,visualWords,visualPrice,visualApply,visualPopup,mapResults,mapTools,mapPoints,visualMapShell,visualFilterStatus,visualStatus,showVisualPin,visualRecords:()=>visualRecords,visualMatches:()=>visualMatches};',view);
 await view.ui.setMapOpen(true);
 assert.equal(view.ui.mapResults.children.length,0);assert(!messages.some(m=>m.type==='MKP_RANK_CITY_DISTANCE'||m.type==='MKP_MAP_TILE'||m.type==='MKP_LOAD_MORE_STEP'));
 assert(!view.ui.visualFilterForm.classList.contains('mkp-ext-hidden'));
+assert.equal(view.ui.visualLocal.hidden,false,'Current-page loading is available without waiting for a failure');
 view.ui.visualTags.value='extension';view.ui.visualFilterForm.onsubmit({preventDefault(){}});
 for(let i=0;i<20;i++)await Promise.resolve();
 assert.equal(view.ui.visualMatches().length,2);assert.equal(view.ui.mapResults.children.length,2);

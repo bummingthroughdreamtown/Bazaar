@@ -116,7 +116,7 @@ function buildManifestJson(): string {
     {
       manifest_version: 3,
       name: 'Bazaar for Firefox',
-      version: '1.5.0',
+      version: '1.5.1',
       description:
         'Firefox overlay for Facebook Marketplace with approximate drive times, pickup maps, favorite filters and local listing tools.',
       permissions: ['storage', 'activeTab', 'webRequest', 'webRequestBlocking'],
@@ -1189,6 +1189,7 @@ function loaderRedirectReason(url) {
 function requestLoaderStep(msg,sender) {
   const info=loaderOwner(msg,sender);
   if(!info)return Promise.resolve({ok:false,reason:'invalid_page'});
+  const visual=msg.visual===true;
   const epoch=loaderEpoch.get(info.owner)||0;
   const requested=()=>epoch===(loaderEpoch.get(info.owner)||0);
   const task=loaderQueue.catch(()=>{}).then(async()=>{
@@ -1316,7 +1317,7 @@ function requestLoaderStep(msg,sender) {
           }
         }else if(current.url!=='about:blank'||current.status==='complete'){
           stage='helper_connection';
-          const reply=await loaderTabMessage(record.worker,{type:'MKP_LOADER_STEP_WORKER',pageUrl:record.page},24000);
+          const reply=await loaderTabMessage(record.worker,{type:'MKP_LOADER_STEP_WORKER',pageUrl:record.page,visual},visual?32000:24000);
           if(!requested())return {ok:false,reason:'cancelled'};
           if(loaderRecord!==record){
             // A real closure while waiting for a reply can be repaired in the
@@ -1326,8 +1327,14 @@ function requestLoaderStep(msg,sender) {
           if(reply?.ok){
             // On some Facebook layouts blocked images prevent initial card
             // rendering. Retry once with normal photos, not a private API.
-            if(reply.observed===0&&reply.noCards===true&&record.blockPhotos!==false&&!reloaded){
-              reloaded=true;record.blockPhotos=false;await persistLoader(record);
+            // A partially hydrated visual feed can stall with just 1–2 cards,
+            // even though noCards is false. Allow native thumbnails on one
+            // early recovery reload after two empty replies. Don't restart a
+            // mature collection and lose its native scroll position.
+            record.visualStalls=visual&&!reply.observed?(record.visualStalls||0)+1:0;
+            const earlyVisualStall=visual&&record.visualStalls>=2&&Number(msg.collected)<50;
+            if(reply.observed===0&&(reply.noCards===true||earlyVisualStall)&&record.blockPhotos!==false&&!reloaded){
+              reloaded=true;record.visualStalls=0;record.blockPhotos=false;await persistLoader(record);
               try{if(browser.tabs.reload)await browser.tabs.reload(record.worker);else await browser.tabs.update(record.worker,{url:record.launchUrl||record.page});}catch(_){}
               continue;
             }
@@ -3905,6 +3912,7 @@ ${buildArchiveIdentityJs()}
       lastItemsSig = nextSig;
       updateView();
     }
+    return eligible;
   }
 
   function getFilteredItems() {
@@ -4044,29 +4052,29 @@ ${buildArchiveIdentityJs()}
       }
       return {observed,last};
     }
-    async function nextBatch(page) {
+    async function nextBatch(page,visual=false) {
       const staged=new Map();
-      let initial=collect(staged);
-      const scroll=rankScrollContainer(initial.last);
+      const initial=collect(staged);
+      let last=initial.last;
       const finish=()=>{
         for(const id of staged.keys())seen.add(id);
-        return {ok:true,items:Array.from(staged.values()).filter(Boolean),observed:staged.size,exhausted:!staged.size,noCards:seen.size===0&&!initial.last};
+        return {ok:true,items:Array.from(staged.values()).filter(Boolean),observed:staged.size,exhausted:!staged.size,noCards:seen.size===0&&!last};
       };
       if(!alive(page))return {ok:false,reason:document.visibilityState==='visible'?'helper_active':'search_changed'};
       // Wait for actual card mutations, not a fixed delay on each scroll.
       return new Promise(resolve=>{
-        let observer=null,deadline=null,quiet=null,scanTimer=null,finished=false;
+        let observer=null,deadline=null,quiet=null,scanTimer=null,retryTimer=null,nudgeTimer=null,finished=false,retries=0;
         const done=()=>{
           if(finished)return;
-          finished=true;observer?.disconnect();clearTimeout(deadline);clearTimeout(quiet);clearTimeout(scanTimer);cancelWait=null;
+          finished=true;observer?.disconnect();clearTimeout(deadline);clearTimeout(quiet);clearTimeout(scanTimer);clearTimeout(retryTimer);clearTimeout(nudgeTimer);cancelWait=null;
           if(!alive(page))resolve({ok:false,reason:document.visibilityState==='visible'?'helper_active':'search_changed'});
           else resolve(finish());
         };
         const scan=()=>{
           if(!alive(page)){done();return;}
-          const count=collect(staged).observed;
-          if(staged.size&&(!quiet||count)){
-            clearTimeout(quiet);quiet=setTimeout(done,190);
+          const result=collect(staged);last=result.last||last;
+          if(staged.size&&(!quiet||result.observed)){
+            clearTimeout(quiet);quiet=setTimeout(done,visual?450:190);
           }
         };
         const schedule=()=>{
@@ -4076,25 +4084,34 @@ ${buildArchiveIdentityJs()}
         cancelWait=done;
         observer=new MutationObserver(schedule);
         observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['href','src','srcset','alt']});
-        deadline=setTimeout(()=>{scan();done();},initial.last||seen.size?8000:18000);
+        deadline=setTimeout(()=>{scan();done();},visual?(initial.last||seen.size?18000:22000):(initial.last||seen.size?8000:18000));
         if(staged.size){scan();return;}
-        const nextButton=Array.from(scroll.querySelectorAll('button,[role="button"]')).find(node=>{
-          if(node.closest('a[href*="/marketplace/item/"],[role="dialog"],nav,[role="navigation"]'))return false;
-          const label=String(node.getAttribute('aria-label')||node.textContent||'').trim().toLowerCase();
-          return ['load more','load more listings','see more listings','see more results'].includes(label)&&node.getClientRects().length&&!node.disabled&&node.getAttribute('aria-disabled')!=='true';
-        });
-        if(!alive(page)){done();return;}
-        if(nextButton)nextButton.click();
-        else if(initial.last){
-          // Only the inactive helper scrolls. If already at its bottom, nudge
-          // back then forward to retrigger a native infinite-scroll sentinel.
-          const bottom=Math.max(0,scroll.scrollHeight-scroll.clientHeight);
-          if(scroll.scrollTop>=bottom-10&&bottom>0){
-            scroll.scrollTop=Math.max(0,bottom-280);
-            setTimeout(()=>{if(!finished&&alive(page))scroll.scrollTop=scroll.scrollHeight;},110);
-          }else scroll.scrollTop=scroll.scrollHeight;
+        function advance(){
+          if(finished||!alive(page)){done();return;}
+          scan();
+          if(staged.size)return;
+          // The initial shell can have no cards or the wrong scroll container.
+          // Re-resolve it after hydration/reflow, not only on the first attempt.
+          const scroll=rankScrollContainer(last?.isConnected===false?null:last);
+          const nextButton=Array.from(scroll.querySelectorAll('button,[role="button"]')).find(node=>{
+            if(node.closest('a[href*="/marketplace/item/"],[role="dialog"],nav,[role="navigation"]'))return false;
+            const label=String(node.getAttribute('aria-label')||node.textContent||'').trim().toLowerCase();
+            return ['load more','load more listings','see more listings','see more results'].includes(label)&&node.getClientRects().length&&!node.disabled&&node.getAttribute('aria-disabled')!=='true';
+          });
+          if(nextButton)nextButton.click();
+          else if(last){
+            // Only the hidden helper scrolls. Re-trigger a native sentinel
+            // if the first scroll landed before Facebook finished layout.
+            const bottom=Math.max(0,scroll.scrollHeight-scroll.clientHeight);
+            if(scroll.scrollTop>=bottom-10&&bottom>0){
+              scroll.scrollTop=Math.max(0,bottom-280);
+              nudgeTimer=setTimeout(()=>{if(!finished&&alive(page))scroll.scrollTop=scroll.scrollHeight;},180);
+            }else scroll.scrollTop=scroll.scrollHeight;
+          }
+          scan();
+          if(visual&&!staged.size&&++retries<4)retryTimer=setTimeout(advance,4000);
         }
-        scan();
+        advance();
       });
     }
     const release=()=>{
@@ -4119,7 +4136,7 @@ ${buildArchiveIdentityJs()}
       if(document.visibilityState==='visible')return Promise.resolve({ok:false,reason:sawHidden?'helper_active':'helper_visibility_pending'});
       if(!alive(msg.pageUrl))return Promise.resolve({ok:false,reason:'search_changed'});
       if(busy)return Promise.resolve({ok:false,reason:'busy'});
-      busy=true;return nextBatch(msg.pageUrl).catch(()=>({ok:false,reason:'worker_error'})).finally(()=>{busy=false;});
+      busy=true;return nextBatch(msg.pageUrl,msg.visual===true).catch(()=>({ok:false,reason:'worker_error'})).finally(()=>{busy=false;});
     };
     extApi.runtime.onMessage.addListener(listener);
     document.addEventListener('visibilitychange',onVisibility);
@@ -4269,7 +4286,7 @@ ${buildArchiveIdentityJs()}
   const tiles=new Map();
   const VISUAL_LIMIT=1500,VISUAL_MAP_BATCH=40;
   let visualPage='',visualPool=new Map(),visualEpoch=0,visualFilterEpoch=0,visualRunning=false,visualHydrating=false,visualFiltered=false;
-  let visualSavedAt=0,visualRelease=Promise.resolve(),visualFallback=false,visualCriteria=null,visualMatches=[],visualGroups=new Map(),visualRecords=new Map();
+  let visualSavedAt=0,visualRelease=Promise.resolve(),visualCriteria=null,visualMatches=[],visualGroups=new Map(),visualRecords=new Map();
   let visualPlotBusy=false,visualPlotCursor=0,visualCacheReady=false,visualGalleryCount=0,visualGalleryLabels=new Map(),visualSelected='',visualPopupItems=[],visualPopupIndex=0,visualHomeKey='',visualAutoFit=true;
   const mapPane=el('section','mkp-ext-map-pane mkp-ext-hidden');
   const visualForm=el('form','mkp-ext-visual-form'),visualSearchInput=el('input','mkp-ext-input mkp-ext-grow');
@@ -4527,16 +4544,19 @@ ${buildArchiveIdentityJs()}
     return groups;
   }
   async function collectVisualBatches({pool,target,step,valid,progress,maxSteps=220,maxMs=15*60000,limit=1500}) {
-    const started=Date.now();let attempts=0;
+    const started=Date.now();let attempts=0,stalls=0;
     while(valid()&&visualEligible(pool).length<target&&pool.size<limit&&attempts<maxSteps&&Date.now()-started<maxMs){
       attempts++;
       const response=await step();
       if(!valid())return {reason:'cancelled',attempts};
       if(!response?.ok)return {reason:'issue',issue:response?.reason||'background_unreachable',attempts};
-      mergeVisualItems(pool,response.items,limit);
-      await progress(attempts,response);
+      const added=mergeVisualItems(pool,response.items,limit);
+      // Duplicate-only batches still advance the native feed during cache
+      // catch-up. One quiet batch is not evidence that Facebook ran out.
+      stalls=added||response.observed?0:stalls+1;
+      await progress(attempts,response,stalls);
       if(visualEligible(pool).length>=target)break;
-      if(response.exhausted||!response.observed)return {reason:'exhausted',attempts};
+      if(stalls>=3)return {reason:'stalled',attempts};
     }
     return {reason:!valid()?'cancelled':visualEligible(pool).length>=target?'target':pool.size>=limit?'capacity':'limit',attempts};
   }
@@ -4549,7 +4569,8 @@ ${buildArchiveIdentityJs()}
     visualStatus.textContent=n.toLocaleString()+' / '+target.toLocaleString()+' eligible listings'+(message?' · '+message:'');
     visualFilterForm.classList.toggle('mkp-ext-hidden',visualRunning||visualHydrating||!n);
     visualStart.disabled=visualRunning||visualHydrating;visualPause.hidden=!visualRunning;
-    visualLocal.hidden=!visualFallback||visualRunning||visualHydrating;
+    visualLocal.hidden=visualRunning||visualHydrating||!visualSearchPage(location.href)||!sameLoaderPage(location.href,visualPage);
+    visualLocal.disabled=n>=target;
     visualSearchInput.disabled=visualRunning;visualTarget.disabled=visualRunning;
     visualStart.textContent=n?'Collect / resume':'Collect listings';
   }
@@ -4601,12 +4622,12 @@ ${buildArchiveIdentityJs()}
       if(filter){visualTags.value=(filter.tags||[]).join(', ');visualWords.value=filter.query||'';visualPrice.value=filter.maxPrice===null?'':String(filter.maxPrice);}
     }
     mergeVisualItems(visualPool,seed,VISUAL_LIMIT);
-    visualHydrating=false;visualFallback=false;visualProgressText(visualSavedAt?'Cached search (prices/photos may be stale) · '+new Date(visualSavedAt).toLocaleDateString()+(announce?' · apply tags below or collect more.':''):visualCount()?'Current page loaded · collect more or apply tags.':'Ready to collect.');
-    visualFallback=false;refreshVisualCacheList();return true;
+    visualHydrating=false;visualProgressText(visualSavedAt?'Cached search (prices/photos may be stale) · '+new Date(visualSavedAt).toLocaleDateString()+(announce?' · apply tags below or collect more.':''):visualCount()?'Current page loaded · collect more or apply tags.':'Ready to collect.');
+    refreshVisualCacheList();return true;
   }
   function pauseVisual(message='Paused. Saving collected listings…') {
     if(!visualRunning)return;
-    ++visualEpoch;visualRunning=false;visualFallback=false;visualRelease=sendBg({type:'MKP_LOADER_RELEASE'});
+    ++visualEpoch;visualRunning=false;visualRelease=sendBg({type:'MKP_LOADER_RELEASE'});
     visualProgressText(message);
     const page=visualPage,pool=visualPool;
     saveVisualCache(page,pool).then(reply=>{if(mapOpen&&!visualRunning&&page===visualPage){visualProgressText(reply?.ok?'Paused · saved locally.':'Paused · cache could not be written.');refreshVisualCacheList();}});
@@ -4630,7 +4651,7 @@ ${buildArchiveIdentityJs()}
     if(!sameLoaderPage(page,location.href)){await launchVisualSearch(page,target);return;}
     if(page!==visualPage){if(!await openVisualCache(page,false))return;}
     if(!mapOpen)return;
-    resetVisualMap();visualRunning=true;visualFallback=false;
+    resetVisualMap();visualRunning=true;
     const token=++visualEpoch,valid=()=>mapOpen&&visualRunning&&token===visualEpoch&&sameLoaderPage(location.href,page);
     visualProgressText(local?'Collecting in this tab; original scroll will be restored…':'Collecting in a hidden Marketplace tab…');
     await visualRelease.catch(()=>{});
@@ -4640,37 +4661,48 @@ ${buildArchiveIdentityJs()}
     if(visualCount()>=target){
       visualRunning=false;const saved=await saveVisualCache();visualProgressText(saved?.partial?'Target reached · '+saved.savedCount+' cached (storage limit). Apply tags below.':saved?.ok?'Target reached · saved locally. Apply tags below.':'Target reached · apply tags below; cache write failed.');refreshVisualCacheList();return;
     }
-    let scroller=null,scrollTop=0;
-    if(local){
-      await sendBg({type:'MKP_LOADER_RELEASE'});
-      const anchor=Array.from(document.querySelectorAll('a[href*="/marketplace/item/"]')).filter(node=>!panel.contains(node)&&!rankedNode(node)&&!node.closest('[role="dialog"],nav')).at(-1);
-      scroller=rankScrollContainer(anchor);scrollTop=scroller.scrollTop;
+    const localScrolls=new Map(),localSeen=new Set();
+    if(local)await sendBg({type:'MKP_LOADER_RELEASE'});
+    function observeLocal(){
+      let observed=0;
+      for(const item of scrapeListings()||[])if(!localSeen.has(item.id)){localSeen.add(item.id);observed++;}
+      return observed;
     }
     const step=local?async()=>{
-      const before=visualPool.size;
-      const button=Array.from(scroller.querySelectorAll('button,[role="button"]')).find(node=>!panel.contains(node)&&!rankedNode(node)&&!node.closest('a[href*="/marketplace/item/"],[role="dialog"],nav')&&
-        ['load more','load more listings','see more listings','see more results'].includes(String(node.getAttribute('aria-label')||node.textContent||'').trim().toLowerCase())&&node.getClientRects().length&&!node.disabled);
-      if(button)button.click();
-      else{scroller.scrollTop=Math.max(0,scroller.scrollHeight-scroller.clientHeight-300);await new Promise(resolve=>setTimeout(resolve,150));if(valid())scroller.scrollTop=scroller.scrollHeight;}
-      for(let i=0;i<16&&valid();i++){await new Promise(resolve=>setTimeout(resolve,500));if(!valid())break;scrapeListings();if(visualPool.size>before)break;}
-      return {ok:true,items:[],observed:visualPool.size-before,exhausted:visualPool.size===before};
-    }:()=>sendBg({type:'MKP_LOAD_MORE_STEP',pageUrl:page});
+      // A restored archive may already contain the native cards we encounter.
+      // Count distinct native observations, not only additions to the archive.
+      let observed=observeLocal();
+      if(observed)return {ok:true,items:[],observed};
+      for(let i=0;i<36&&valid();i++){
+        if(i%8===0){
+          const anchor=Array.from(document.querySelectorAll('a[href*="/marketplace/item/"]')).filter(node=>!panel.contains(node)&&!rankedNode(node)&&!node.closest('[role="dialog"],nav,[role="navigation"]')).at(-1);
+          const scroller=rankScrollContainer(anchor);
+          if(!localScrolls.has(scroller))localScrolls.set(scroller,scroller.scrollTop);
+          const button=Array.from(scroller.querySelectorAll('button,[role="button"]')).find(node=>!panel.contains(node)&&!rankedNode(node)&&!node.closest('a[href*="/marketplace/item/"],[role="dialog"],nav,[role="navigation"]')&&
+            ['load more','load more listings','see more listings','see more results'].includes(String(node.getAttribute('aria-label')||node.textContent||'').trim().toLowerCase())&&node.getClientRects().length&&!node.disabled&&node.getAttribute('aria-disabled')!=='true');
+          if(button)button.click();
+          else if(anchor){scroller.scrollTop=Math.max(0,scroller.scrollHeight-scroller.clientHeight-300);await new Promise(resolve=>setTimeout(resolve,180));if(valid())scroller.scrollTop=scroller.scrollHeight;}
+        }
+        await new Promise(resolve=>setTimeout(resolve,500));if(!valid())break;
+        observed+=observeLocal();if(observed)break;
+      }
+      return {ok:true,items:[],observed,exhausted:!observed};
+    }:()=>sendBg({type:'MKP_LOAD_MORE_STEP',pageUrl:page,visual:true,collected:visualPool.size});
     let result;
     try{
-      result=await collectVisualBatches({pool:visualPool,target,step,valid,progress:async(attempt,response)=>{
+      result=await collectVisualBatches({pool:visualPool,target,step,valid,progress:async(attempt,response,stalls)=>{
         if(!valid())return;
-        visualProgressText(response.observed?'Collecting unique listings…':'Waiting for Marketplace…');
+        visualProgressText(stalls?'Marketplace is quiet; checking again ('+stalls+'/3)…':'Collecting unique listings…');
         if(attempt%8===0){await saveVisualCache(page,visualPool);}
       }});
     }catch(_){result={reason:'issue',issue:'background_unreachable'};}
-    finally{if(local&&sameLoaderPage(location.href,page)&&scroller)scroller.scrollTop=scrollTop;}
+    finally{if(local&&sameLoaderPage(location.href,page))for(const [scroller,top] of localScrolls)scroller.scrollTop=top;}
     if(!valid())return;
     visualRunning=false;visualRelease=sendBg({type:'MKP_LOADER_RELEASE'});
-    visualFallback=!local&&result.reason==='issue';
-    const msg=result.reason==='target'?'Target reached.':result.reason==='exhausted'?'Marketplace stopped yielding new listings.':result.reason==='capacity'?'Local collection limit reached.':result.reason==='limit'?'Collection time limit reached. Resume if you need more.':loaderIssueText(result.issue);
+    const msg=result.reason==='target'?'Target reached.':result.reason==='stalled'?'No new listings after three attempts. Marketplace may be paused or out of results. '+(local?'Refresh Marketplace or resume.':'Try Load here or retry from a refreshed Marketplace page.'):result.reason==='capacity'?'Local collection limit reached.':result.reason==='limit'?'Collection time limit reached. Resume if you need more.':loaderIssueText(result.issue);
     const saved=await saveVisualCache(page,visualPool);
     if(!mapOpen||token!==visualEpoch)return;
-    visualProgressText(msg+(saved?.partial?' · '+saved.savedCount+' cached (storage limit); apply tags below.':saved?.ok?' · Saved locally; apply tags below.':' · Cache not saved; you can still filter collected listings.'));
+    visualProgressText(msg+(saved?.partial?' · '+saved.savedCount+' cached (storage limit); apply tags below.':saved?.ok?' · Saved locally; apply tags below.':visualCount()?' · Cache not saved; you can still filter collected listings.':' · No eligible listings collected yet.'));
     refreshVisualCacheList();
   }
   visualForm.onsubmit=event=>{event.preventDefault();startVisualCollection();};
@@ -6018,7 +6050,7 @@ Install for testing:
 3. Refresh an existing Marketplace tab. Click Bazaar in the Facebook top bar next to the nine-square Menu, or use its Firefox toolbar menu.
 4. In the Bazaar Firefox toolbar menu, paste your existing CARTO API key in CARTO map settings and click Save key. Street and light maps use CARTO directly; satellite maps use Esri. No OpenStreetMap tile-server fallback.
 5. Set your Home ZIP. On listing details, Bazaar expands left to display the drive estimate in the top bar. The popout uses the same distance colors as Saved. No meetup preference is required; the inline meetup badge has been removed.
-6. Open Visual Map Search, collect 500, 1,000 or 1,500 unique eligible listings for a normal Marketplace search, then apply tags/words or a price limit. Cached searches are local, reusable for 30 days, and store metadata only; listings may change and old thumbnail URLs may expire. Map pins are approximate city centers, with photos, prices and estimated travel times for matching results only.
+6. Open Visual Map Search, collect 500, 1,000 or 1,500 unique eligible listings for a normal Marketplace search, then apply tags/words or a price limit. If the hidden search stalls, Bazaar retries three quiet batches before pausing. Load here is also available on the active Marketplace search and restores the previous scroll when finished. Cached searches are local, reusable for 30 days, and store metadata only; listings may change and old thumbnail URLs may expire. Map pins are approximate city centers, with photos, prices and estimated travel times for matching results only.
 
 Saved and navigation:
 - Load More keeps the current Marketplace tab in place. After you enable hidden background loading in the Firefox toolbar menu, Bazaar opens/reuses one hidden helper tab on the same normal search, skips known listing IDs, and collects up to five new batches (a bounded catch-up may take longer). Firefox may briefly show the new blank tab before hiding it. Unsupported browsers use the opt-in Load here fallback. The helper avoids downloading Facebook CDN images while registered; photos for matching cards can load normally in your visible tab. Fresh cards show a bottom-right badge and stay grouped at the top in closest-to-farthest order until the next Load More, when older fresh cards merge into the rest. Estimates reorder cards within their group as distances become available; unknown distances appear last in each group. Closing/disabling the search or opening the helper yourself releases it. If Facebook pauses background tabs, Bazaar reports the specific problem and offers the opt-in Load here (temporarily scrolls) action that restores your view after loading; background Load More itself never scrolls the visible page.

@@ -7,7 +7,7 @@ const page='https://www.facebook.com/marketplace/search/?query=ladders';
 const original={id:11,windowId:1,url:page,active:true,hidden:false,status:'complete'};
 const tabs=new Map([[original.id,original]]);
 const session={},created=[],removed=[],messages=[];
-let nextId=31,step=0,unavailable=0,wrongRole=false,noCards=false,omitOwnerUrl=false,blankNavigationFails=0;
+let nextId=31,step=0,unavailable=0,wrongRole=false,noCards=false,partialStalls=0,omitOwnerUrl=false,blankNavigationFails=0;
 let permission=false,hideFails=false,getFails=0,queryFails=false,closeOnStep=false,keepDiscarded=false,removeFails=false;
 const hiddenIds=[],navigated=[];
 const reloaded=[];
@@ -36,6 +36,7 @@ const browser={
       if(unavailable>0){unavailable--;throw Error('No receiver');}
       if(wrongRole){wrongRole=false;return {ok:false,reason:'wrong_role'};}
       if(noCards){noCards=false;return {ok:true,observed:0,items:[],noCards:true,exhausted:true};}
+      if(partialStalls>0){partialStalls--;return {ok:true,observed:0,items:[],noCards:false,exhausted:true};}
       return {ok:true,observed:1,items:[{id:String(8000+ ++step),title:'Ladder',price:40,location:'Clarksville, TN',image:'https://scontent.example.fbcdn.net/x.jpg'}, {id:'bad',title:'invalid'}]};
     },
     remove:async id=>{assert.notEqual(id,original.id);assert.equal(tabs.get(id)?.active,false);if(removeFails)throw Error('Removal failed');removed.push(id);tabs.delete(id);await onRemoved.fire(id);}
@@ -114,6 +115,23 @@ assert.equal(reloaded.length,2);
 const lastWorker=nextId-1;
 assert(!bg.gatePhotoRequest({...photo,tabId:lastWorker,documentUrl:original.url}).cancel);
 await bg.requestLoaderRelease(sender());
+const visualLoad=collected=>bg.requestLoaderStep({pageUrl:original.url,visual:true,collected},sender());
+assert((await visualLoad(2)).ok);
+const reloadBefore=reloaded.length;
+partialStalls=2;
+assert.equal((await visualLoad(2)).observed,0,'Retry a partially hydrated feed without immediately reloading');
+assert.equal(reloaded.length,reloadBefore);
+assert((await visualLoad(2)).observed>0,'Second early stall retries once with native photos');
+assert.equal(reloaded.length,reloadBefore+1);
+assert(!bg.gatePhotoRequest({...photo,tabId:nextId-1,documentUrl:original.url}).cancel);
+await bg.requestLoaderRelease(sender());
+assert((await visualLoad(600)).ok);
+partialStalls=2;
+assert.equal((await visualLoad(600)).observed,0);
+assert.equal((await visualLoad(600)).observed,0);
+assert.equal(reloaded.length,reloadBefore+1,'A mature visual feed is never restarted just because it pauses');
+
+await bg.requestLoaderRelease(sender());
 assert(tabs.has(original.id));assert(tabs.has(worker));
 // Failed hiding never navigates a visible Facebook tab and cleans the blank.
 const priorNavigations=navigated.length;
@@ -161,15 +179,15 @@ console.log('Background tab fixture: permission gating, hidden-before-navigation
 const begin=content.indexOf('  function runLoaderWorker() {'),end=content.indexOf('  if(workerMode){runLoaderWorker();return;}',begin);
 assert(begin>=0&&end>begin);
 const code=content.slice(begin,end);
-let liveListener=null,visibilityListener=null,observer=null,scrolled=[],released=false,n=0;
+let liveListener=null,visibilityListener=null,observer=null,scrolled=[],released=false,n=0,delayed=false,delayedAdvance=0;
 const row=id=>({id:String(id),closest:()=>null,querySelector:()=>({src:'https://scontent.example.fbcdn.net/'+id+'.jpg'})});
 const rows=[row(501)];
 const scroller={scrollHeight:2400,clientHeight:600,querySelectorAll:()=>[]};
-Object.defineProperty(scroller,'scrollTop',{get:()=>n,set:v=>{scrolled.push(v);n=v;rows.push(row(502));observer?.callback();}});
+Object.defineProperty(scroller,'scrollTop',{get:()=>n,set:v=>{scrolled.push(v);n=v;if(!delayed){rows.push(row(502));observer?.callback();}else if(++delayedAdvance>=2){rows.push(row(503));observer?.callback();}}});
 const doc={visibilityState:'visible',body:{},querySelectorAll:()=>rows,
   addEventListener:(name,fn)=>{if(name==='visibilitychange')visibilityListener=fn;},
   removeEventListener:()=>{}};
-const workerContext=vm.createContext({URL,location:{href:page},document:doc,window:{__mkpOverlayLoaded:true},setTimeout,clearTimeout,
+const workerContext=vm.createContext({URL,location:{href:page},document:doc,window:{__mkpOverlayLoaded:true},setTimeout:(fn,ms)=>setTimeout(fn,ms===4000?20:ms),clearTimeout,
   sameLoaderPage:(a,b)=>a===b,marketplaceListingId:a=>a.id,listingCardRoot:a=>a,shippingLayoutCell:a=>a,
   readListingFields:()=>({known:true,title:'Ladder',price:80,location:'Nashville, TN',age:'2 days ago'}),
   parseAgeMs:()=>2*86400000,originalListingImage:i=>i.src,imageUrls:()=>[],hasShippingLabel:()=>false,clickNativeHide:async(id,cell,allowed)=>({ok:Boolean(cell&&cell.id===id&&allowed()),requested:Boolean(cell)}),
@@ -189,6 +207,12 @@ assert.equal(batch2.items[0].image,'https://scontent.example.fbcdn.net/502.jpg')
 assert((await liveListener({type:'MKP_LOADER_NATIVE_HIDE_WORKER',pageUrl:page,id:'502'})).ok);
 assert(!(await liveListener({type:'MKP_LOADER_NATIVE_HIDE_WORKER',pageUrl:page,id:'999'})).ok);
 assert.equal(scrolled.length,1,'Hide does not cause helper scrolling');
+delayed=true;n=0;
+const delayedBatch=await liveListener({type:'MKP_LOADER_STEP_WORKER',pageUrl:page,visual:true});
+assert.deepEqual(Array.from(delayedBatch.items,i=>i.id),['503'],'A delayed Facebook load responds to another scroll trigger');
+assert(delayedAdvance>=2);
+const totalScrolls=scrolled.length;
+
 doc.visibilityState='visible';visibilityListener();
-assert(released);assert.equal(liveListener,null);assert.equal(scrolled.length,1);
+assert(released);assert.equal(liveListener,null);assert.equal(scrolled.length,totalScrolls);
 console.log('Helper content fixture: initial rendered cards, native background scroll, mutation-based incremental capture, and user activation release passed.');
