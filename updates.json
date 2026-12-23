@@ -3,9 +3,9 @@
     "{12eb1a83-55e9-45af-a13c-1f879e6b951c}": {
       "updates": [
         {
-          "version": "1.4.10",
-          "update_link": "https://github.com/bummingthroughdreamtown/Bazaar/releases/download/v1.4.10/Bazaar-firefox-v1.4.10.xpi",
-          "update_hash": "sha256:88d8e6218df32d66f232ba39c9ad48098ccaa8dd86e00c844064e076fdcd6239"
+          "version": "1.5.0",
+          "update_link": "https://github.com/bummingthroughdreamtown/Bazaar/releases/download/v1.5.0/Bazaar-firefox-v1.5.0.xpi",
+          "update_hash": "sha256:fc930a1a1274f45fd0485f32f278dc11216fa2e265a005b6340e5664b79876d8"
         }
       ]
     }
